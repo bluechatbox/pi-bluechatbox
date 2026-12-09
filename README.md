@@ -6,6 +6,8 @@ Chat with your Pi agent from the BlueChatBox app (iPhone, Android, Mac, web).
 ```bash
 pi install npm:@bluechatbox/pi-bluechatbox
 ```
+On pi.dev: [pi.dev/packages/@bluechatbox/pi-bluechatbox](https://pi.dev/packages/@bluechatbox/pi-bluechatbox).
+
 Then, in Pi, run `/bluechatbox`. It asks for a name for your agent and your BlueChatBox username or email, then you approve the agent in the app (or open the link it shows if you don't have an account yet) and confirm "Is this you?" in Pi. A chat with your agent opens in BlueChatBox.
 
 ## How it works
