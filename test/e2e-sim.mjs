@@ -1,0 +1,280 @@
+// Offline test of src/e2e.ts against an in-memory stand-in for BlueChatBox's e2e server API.
+// The owner's side is played by the MLS core directly, the way the web app does it.
+// Ported from the OpenClaw plugin's test, with the parts Pi uses (no side chats, titles, jobs or polls).
+// Run: node --experimental-transform-types --import ./test/ts-resolve.mjs test/e2e-sim.mjs
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-pi-e2e-sim-"));
+process.env.PI_CODING_AGENT_DIR = dir;
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const { E2e } = await import(path.join(root, "src/e2e.ts"));
+const { hooks } = await import(path.join(root, "src/client.ts"));
+const media = await import(path.join(root, "src/media.ts"));
+const { Device } = createRequire(import.meta.url)(path.join(root, "mls/bcb_mls.js"));
+
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = (u) => Buffer.from(u).toString("base64"), unb64 = (s) => new Uint8Array(Buffer.from(s, "base64"));
+const MAIN = "main-chat", SIDE = "side-chat", OWNER = "owner", AGENT = "agent";
+let ok = 0;
+const check = (cond, what) => { if (!cond) { console.error("FAIL:", what); process.exit(1); } ok++; console.log("ok:", what); };
+
+// ---- stand-in server ----
+const srv = { opened: new Set(), viewOnce: new Set(), hiccup: false, on: false, devices: new Map(), commits: [], welcomes: [], rows: [], seq: 0, wid: 0, files: new Map(), chats: new Map(), jobs: [] };
+const devs = (u) => srv.devices.get(u) ?? srv.devices.set(u, new Map()).get(u);
+function api(tool, a) {
+  if (tool === "e2e") switch (a.action) {
+    case "state": return { available: true, on: srv.on, group_chat_id: MAIN, epoch: srv.commits.length, generation: srv.gen ?? 0 };
+    case "devices": return { devices: [...devs(a.user_id)].map(([device_id, kps]) => ({ device_id, unused: kps.length })) };
+    case "publish_key_packages": { const l = devs(AGENT).get(a.device_id) ?? []; l.push(...a.packages); devs(AGENT).set(a.device_id, l); return { unused: l.length }; }
+    case "forget_device": for (const m of srv.devices.values()) m.delete(a.device_id); return {};
+    case "claim_key_package": { const l = devs(a.user_id).get(a.device_id); if (!l?.length) throw new Error("none left"); return { key_package: l.shift() }; }
+    case "epoch": { const res = { epoch: srv.commits.length }; const f = srv.afterEpoch; srv.afterEpoch = null; f?.(); return res; }
+    case "commits_since": if (srv.hiccup) { srv.hiccup = false; throw new Error("canceling statement due to statement timeout"); } return { commits: srv.commits.map((commit, epoch) => ({ epoch, commit })).filter(c => c.epoch >= a.from_epoch) };
+    case "submit_commit":
+      if (a.epoch !== srv.commits.length) throw new Error(`mls_epoch_conflict (${srv.commits.length})`);
+      srv.commits.push(a.commit);
+      for (const w of a.welcomes ?? []) srv.welcomes.push({ id: ++srv.wid, device_id: w.device_id, group_chat_id: MAIN, epoch: a.epoch, welcome: w.welcome });
+      return { epoch: srv.commits.length };
+    case "welcomes": return { welcomes: srv.welcomes.filter(w => w.device_id === a.device_id) };
+    case "ack_welcome": srv.welcomes = srv.welcomes.filter(w => w.id !== a.id); return {};
+    case "resync_pending": return { chats: srv.resync ? [structuredClone(srv.resync)] : [] };
+    case "resync_done": { const hit = !!srv.resync && (!a.since || srv.resync.since <= a.since); if (hit) srv.resync = null; return { cleared: hit }; }
+    case "upload_file": { const id = `f${++srv.wid}`; srv.files.set(id, a.data_base64); return { file_id: id, size: Buffer.from(a.data_base64, "base64").length }; }
+    case "open_view_once": { if (srv.opened.has(a.message_id)) throw new Error("You already opened this photo."); srv.opened.add(a.message_id); const row = srv.rows.find(r => r.id === a.message_id); return { url: `data:application/octet-stream;base64,${srv.files.get(row.e2e_files[0])}` }; }
+    case "file_url": if (srv.viewOnce.has(a.file_id)) throw new Error("view-once"); return { url: `data:application/octet-stream;base64,${srv.files.get(a.file_id)}` };
+  }
+  if (tool === "send_message") {
+    if (srv.on && !a.e2e) throw new Error("This chat is end-to-end encrypted…");
+    const row = { id: `m${++srv.seq}`, seq: srv.seq, chat_id: a.chat_id, user_id: AGENT, content: a.e2e ? "🔒 Encrypted message" : a.content,
+      ...(a.e2e ? { e2e: { v: 2, epoch: a.e2e.epoch, msg: a.e2e.msg } } : {}), ...(a.e2e?.files ? { e2e_files: a.e2e.files } : {}),
+      ...(a.e2e?.poll ? { poll_e2e: { options: a.e2e.poll.options, multiple: !!a.e2e.poll.multiple, ends_at: a.e2e.poll.ends_after ? "2026-12-08T00:00:00Z" : null } } : {}) };
+    srv.rows.push(row); return { message: { id: row.id } };
+  }
+  if (tool === "new_chat") {
+    if (srv.on && (a.title || a.first_message || !a.title_e2e)) throw new Error("This chat is end-to-end encrypted, so its title must be too");
+    const id = `side${++srv.wid}`; srv.chats.set(id, { chat_id: id, title: a.title ?? "", ...(a.title_e2e ? { title_e2e: a.title_e2e } : {}) });
+    return { chat_id: id };
+  }
+  if (tool === "set_chat_title") { if (srv.on && !a.title_e2e) throw new Error("…its title must be too"); Object.assign(srv.chats.get(a.chat_id), { title: a.title ?? "", title_e2e: a.title_e2e }); return { ok: true }; }
+  if (tool === "report_scheduled_jobs") { if (srv.on && a.jobs.some(j => j.title || !j.e2e)) throw new Error("…its title must be too"); srv.jobs = a.jobs; return { ok: true }; }
+  if (tool === "create_poll") { if (srv.on) throw new Error("This chat is end-to-end encrypted…"); return { message: { id: "plainpoll" } }; }
+  if (tool === "list_owner_chats") return { chats: [...srv.chats.values()].map(c => structuredClone(c)) };
+  if (tool === "edit_message") { const r = srv.rows.find(x => x.id === a.message_id); r.e2e = { v: 2, ...a.e2e }; return { ok: true }; }
+  if (tool === "wait_for_messages") return { messages: srv.rows.filter(r => r.seq > (a.after ?? 0)).map(r => structuredClone(r)) };
+  throw new Error("unexpected tool " + tool);
+}
+const tok = "x." + Buffer.from(JSON.stringify({ sub: AGENT })).toString("base64url") + ".y";
+const client = { token: async () => tok, callRaw: async (t, a) => structuredClone(api(t, structuredClone(a))) };
+client.call = (t, a, s) => hooks.call ? hooks.call(client, t, a, s) : client.callRaw(t, a, s);
+const creds = { baseUrl: "x", refreshToken: "x", agentName: "Test", ownerChatId: MAIN, ownerUserId: OWNER };
+
+// ---- the owner's browser ----
+const web = new Device(enc.encode(`${OWNER}/web1`));
+devs(OWNER).set("web1", [b64(web.keyPackage())]);
+const g = enc.encode(MAIN);
+function ownerSync() {
+  for (const [epoch, c] of srv.commits.entries()) if (epoch === Number(web.epoch(g))) web.process(g, unb64(c));
+  const want = [...[OWNER, AGENT].flatMap(u => [...devs(u).keys()].map(d => `${u}/${d}`))];
+  const have = new Set(web.members(g));
+  const add = want.filter(x => !have.has(x)), gone = [...have].filter(x => !want.includes(x));
+  if (!add.length && !gone.length) return;
+  const kps = add.map(x => { const [u, d] = x.split("/"); return { u, d, kp: unb64(api("e2e", { action: "claim_key_package", user_id: u, device_id: d }).key_package) }; });
+  const c = web.changeMembers(g, kps.map(k => k.kp), gone.map(x => enc.encode(x)));
+  api("e2e", { action: "submit_commit", epoch: Number(web.epoch(g)), commit: b64(c.commit), welcomes: c.welcome ? kps.map(k => ({ user_id: k.u, device_id: k.d, welcome: b64(c.welcome) })) : [] });
+  web.applyPendingCommit(g);
+}
+function ownerSend(chat, text) {
+  ownerSync();
+  const msg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: chat, text, reply_to: null }))));
+  srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: chat, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg } });
+  return srv.seq;
+}
+const ownerRead = (row) => JSON.parse(dec.decode(web.process(g, unb64(row.e2e.msg)).plaintext));
+
+// 1. Start while off: registers key packages, doesn't encrypt.
+let e = new E2e(client, creds);
+await e.start(new AbortController().signal);
+check(e.active, "active when the feature is available");
+const agentDev = [...devs(AGENT).keys()][0];
+check(devs(AGENT).get(agentDev).length >= 20, "published key packages");
+await client.call("send_message", { chat_id: MAIN, content: "plain while off" });
+check(srv.rows.at(-1).content === "plain while off", "plain send while off");
+
+// 2. Owner turns it on, creates the group and adds the agent.
+srv.on = true;
+web.createGroup(g);
+ownerSync();
+check(web.members(g).length === 2, "owner added the agent device");
+let after = ownerSend(MAIN, "hello agent");
+let r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "hello agent", "agent decrypts after joining from the welcome");
+
+// 3. Agent replies (send rejected as plain -> encrypted).
+await client.call("send_message", { chat_id: MAIN, content: "hi owner", reply_to: r.messages[0].id });
+let row = srv.rows.at(-1);
+check(row.e2e && row.content === "🔒 Encrypted message", "agent's reply went out encrypted");
+check(ownerRead(row).text === "hi owner" && ownerRead.length >= 0, "owner decrypts the agent's reply");
+// Edit (streaming) of the agent's own message.
+await client.call("edit_message", { message_id: row.id, content: "hi owner, edited", streaming: true });
+check(ownerRead(srv.rows.at(-1)).text === "hi owner, edited", "owner decrypts the agent's edit");
+// Reading back our own messages comes from the saved copy.
+r = await client.call("wait_for_messages", { after: 0 });
+check(r.messages.find(m => m.id === row.id).content === "hi owner, edited", "agent reads its own encrypted message back");
+check(r.messages.find(m => m.content === "hello agent"), "already-decrypted message read again from the store");
+
+
+// 3b. Pi's buttons and task cards go out encrypted; the card's later edits too, and a card posted while
+// off is edited encrypted once the chat is (noteChat).
+await client.call("send_message", { chat_id: MAIN, content: "Pick one", buttons: [{ label: "Yes", reply: "Yes" }, { label: "No", reply: "No" }] });
+row = srv.rows.at(-1);
+check(row.e2e && ownerRead(row).buttons?.length === 2 && row.content === "🔒 Encrypted message", "a reply with buttons goes out encrypted, buttons inside");
+await client.call("send_message", { chat_id: MAIN, content: "⏳ Working on: tests", task: { id: "pi-1", title: "tests", status: "running" } });
+const cardRow = srv.rows.at(-1);
+check(ownerRead(cardRow).task?.id === "pi-1", "a task card goes out encrypted, task inside");
+await client.call("edit_message", { message_id: cardRow.id, content: "✓ Done: tests · 1 min", task: { id: "pi-1", title: "tests", status: "done" } });
+check(ownerRead(srv.rows.find(x => x.id === cardRow.id)).task?.status === "done", "the card's edit goes out encrypted");
+
+// 4b. Files both ways.
+const crypto = await import("node:crypto");
+const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000300000002008060000005c72a87f0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+await client.call("send_file", { chat_id: MAIN, data_base64: png.toString("base64"), filename: "chart.png", caption: "here's the chart" });
+row = srv.rows.at(-1);
+let body = ownerRead(row);
+let att = body.attachments?.[0];
+check(row.e2e_files?.length === 1 && att?.id === row.e2e_files[0] && body.text === "here's the chart", "agent's file goes out encrypted with its id in the clear");
+check(att.kind === "image" && att.mime === "image/png" && att.width === 48 && att.height === 32 && att.size === png.length, "file details inside (type, size, dimensions)");
+const sealed = Buffer.from(srv.files.get(att.id), "base64");
+check(crypto.createHash("sha256").update(sealed).digest("base64") === att.sha256, "checksum matches the uploaded bytes");
+const dc = crypto.createDecipheriv("aes-256-gcm", Buffer.from(att.key, "base64"), Buffer.from(att.nonce, "base64"));
+dc.setAuthTag(sealed.subarray(sealed.length - 16));
+check(Buffer.concat([dc.update(sealed.subarray(0, sealed.length - 16)), dc.final()]).equals(png), "owner decrypts the agent's file");
+// Owner sends a PDF.
+const pdf = Buffer.from("%PDF-1.4\n% a tiny test document\n");
+const k = crypto.randomBytes(32), nn = crypto.randomBytes(12);
+const ci = crypto.createCipheriv("aes-256-gcm", k, nn);
+const blob = Buffer.concat([ci.update(pdf), ci.final(), ci.getAuthTag()]);
+srv.files.set("fo1", blob.toString("base64"));
+ownerSync();
+const fmsg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "", reply_to: null, attachments: [
+  { id: "fo1", kind: "file", name: "notes.pdf", mime: "application/pdf", size: pdf.length, key: k.toString("base64"), nonce: nn.toString("base64"),
+    sha256: crypto.createHash("sha256").update(blob).digest("base64") },
+  { id: "not-tied", kind: "file", name: "sneaky.pdf", key: k.toString("base64"), nonce: nn.toString("base64"), sha256: "x" }] }))));
+srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: MAIN, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg: fmsg }, e2e_files: ["fo1"] });
+r = await client.call("wait_for_messages", { after: srv.seq - 1 });
+const content = r.messages[0].content;
+check(/^\[file:notes\.pdf\|\d+\|application\/pdf\]\(https:\/\/bluechatbox\.com\/e2e-file\//.test(content) && !content.includes("sneaky"), "owner's file shows as a file token; untied ids ignored");
+const link = content.match(/\((https:[^)]+)\)/)[1];
+const got = await e.fileFor(link, 1e6);
+check(got && got.bytes.equals(pdf) && got.mime === "application/pdf", "agent downloads, checks and decrypts the owner's file");
+check(await e.fileFor("https://bluechatbox.com/other", 1e6) === null, "other links aren't touched");
+
+// Pi's download path (media.ts) gets the decrypted bytes for a stand-in link and saves them in the inbox.
+const dl = await media.downloadAttachment({ kind: "file", url: link, name: "notes.pdf", mime: "application/pdf" });
+check(dl.ok && fs.readFileSync(dl.saved.path).equals(pdf) && dl.saved.path.startsWith(path.join(dir, "bluechatbox", "inbox")), "media.ts saves the owner's decrypted file in Pi's inbox");
+// The owner edits that post's caption: the edit carries only text; the file stays.
+const pdfRow = srv.rows.at(-1);
+pdfRow.e2e = { v: 2, epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "edited caption", reply_to: null })))) };
+r = await client.call("wait_for_messages", { after: pdfRow.seq - 1 });
+check(r.messages[0].content.startsWith("edited caption\n[file:notes.pdf|"), "owner's encrypted edit keeps the post's file");
+
+// View-once photo from the owner: opened once through its message.
+const vk = crypto.randomBytes(32), vn = crypto.randomBytes(12);
+const vc = crypto.createCipheriv("aes-256-gcm", vk, vn);
+const vblob = Buffer.concat([vc.update(png), vc.final(), vc.getAuthTag()]);
+srv.files.set("vo1", vblob.toString("base64")); srv.viewOnce.add("vo1");
+const vmsg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "", reply_to: null, attachments: [{ id: "vo1", kind: "image", view_once: true, mime: "image/png", size: png.length, key: vk.toString("base64"), nonce: vn.toString("base64"), sha256: crypto.createHash("sha256").update(vblob).digest("base64") }] }))));
+srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: MAIN, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg: vmsg }, e2e_files: ["vo1"], e2e_view_once: true });
+r = await client.call("wait_for_messages", { after: srv.seq - 1 });
+const vlink = r.messages[0].content.match(/\((https:[^)#]+)/)[1];
+const vgot = await e.fileFor(vlink, 1e6);
+check(vgot?.bytes.equals(png) && srv.opened.has(r.messages[0].id), "owner's view-once photo opened once through open_view_once and decrypted");
+// A server hiccup while syncing doesn't mark a message unreadable for good.
+after = ownerSend(MAIN, "after a hiccup");
+srv.hiccup = true; e.synced.clear();   // make the next read ask the server for commits
+r = await client.call("wait_for_messages", { after: after - 1 });
+const firstTry = r.messages[0].content;
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after a hiccup", `a message hit by a server hiccup decrypts on the next read (first try: ${firstTry.slice(0, 20)})`);
+
+// 4d. Off and on again starts a new group (generation 1): the agent drops its copy and rejoins.
+// A running task card posted while off is re-sent encrypted; the switch is marked until the agent re-sends.
+srv.on = false; e.states?.clear?.();
+await client.call("send_message", { chat_id: MAIN, content: "⏳ Working on: plain card", task: { id: "t1", status: "running" } });
+const card = srv.rows.at(-1);
+check(card.content === "⏳ Working on: plain card" && !card.e2e, "a task card posted while off goes out plain");
+e.noteChat(card.id, MAIN);
+srv.resync = { chat_id: MAIN, on: false, since: "2026-12-10T10:00:00Z" };
+check(await e.prepareResync() === true, "switched off: ready to re-send at once");
+srv.on = true; srv.gen = 1; srv.commits = []; srv.welcomes = [];
+srv.resync = { chat_id: MAIN, on: true, since: "2026-12-10T10:01:00Z" };
+check((await e.resyncPending())[0]?.since === "2026-12-10T10:01:00Z", "resync_pending lists the switch");
+web.deleteGroup(g); web.createGroup(g);
+ownerSync();
+check(await e.prepareResync() === true, "switched on: joins the owner's new group from the welcome, then is ready");
+await client.call("edit_message", { message_id: card.id, content: "⏳ Working on: plain card", task: { id: "t1", status: "running", step: "Reading" } });
+check(card.e2e && ownerRead(srv.rows.find(x => x.id === card.id)).task?.step === "Reading", "the running card is re-sent encrypted for the new group");
+check(await e.resyncDone(MAIN, "2026-12-10T10:00:30Z") === false && srv.resync, "an older 'since' doesn't clear a newer switch");
+check(await e.resyncDone(MAIN, "2026-12-10T10:01:00Z") === true && !srv.resync, "resync_done clears the mark");
+after = ownerSend(MAIN, "after restarting encryption");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after restarting encryption", "follows a new generation: drops the old group and rejoins");
+
+// 4e. Race: right after the switch the agent finds no group and starts its own, while the owner's app
+// creates the real one and adds the agent (its commit lands first). The agent drops its own and joins.
+srv.on = false; e.states?.clear?.();
+srv.on = true; srv.gen = 2; srv.commits = []; srv.welcomes = [];
+srv.afterEpoch = () => { web.deleteGroup(g); web.createGroup(g); ownerSync(); };
+await e.state(MAIN, true);
+await e.prepareResync();
+after = ownerSend(MAIN, "after the race");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after the race", "drops its own group and joins the owner's (race after the switch)");
+await client.call("send_message", { chat_id: MAIN, content: "reply after race" });
+check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads its reply after the race");
+
+// 5. Restart: state restored from disk.
+hooks.call = undefined;
+e = new E2e(client, creds);
+await e.start(new AbortController().signal);
+after = ownerSend(MAIN, "after restart");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after restart", "decrypts after a restart");
+check(fs.statSync(path.join(dir, "bluechatbox/e2e/mls.bin")).mode % 0o1000 === 0o600, "state file is owner-only");
+
+// 6. Owner adds a second device (new epoch); agent catches up.
+const web2 = new Device(enc.encode(`${OWNER}/web2`));
+devs(OWNER).set("web2", [b64(web2.keyPackage())]);
+after = ownerSend(MAIN, "after a new device");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after a new device", "decrypts after a commit it missed");
+
+// 7. Lost state: new device, old one forgotten, owner re-adds.
+hooks.call = undefined;
+fs.rmSync(path.join(dir, "bluechatbox/e2e/mls.bin"));
+e = new E2e(client, creds);
+await e.start(new AbortController().signal);
+check(!devs(AGENT).has(agentDev) && devs(AGENT).size === 1, "old device forgotten, new one registered");
+after = ownerSend(MAIN, "after re-add");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after re-add", "new install decrypts after the owner re-adds it");
+r = await client.call("wait_for_messages", { after: 0 });
+check(r.messages.find(m => m.id === "m3")?.content.startsWith("🔒"), "older messages show as unreadable on the new install");
+check(r.messages.filter(m => m.e2e).every(m => m.content), "every encrypted row has something to show");
+
+
+// 8. Another Pi window takes over: the first lets go (release), the second loads the saved state and decrypts.
+await e.release();
+check(!hooks.call && !fs.existsSync(path.join(dir, "bluechatbox/e2e/lock")), "release lets go of the state and the lock");
+const e2 = new E2e(client, creds);
+await e2.start(new AbortController().signal);
+after = ownerSend(MAIN, "in the other window");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(e2.active && r.messages[0].content === "in the other window", "the next window picks up the saved state and decrypts");
+await e2.release();
+
+console.log(`\nAll ${ok} checks passed.`);
+fs.rmSync(dir, { recursive: true, force: true });
+process.exit(0);

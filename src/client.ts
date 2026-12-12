@@ -19,7 +19,17 @@ export type Creds = {
   ownerName?: string;
   claimCode?: string;
   claimUri?: string;
+  e2eDevice?: string;        // this install's end-to-end encryption device (see e2e.ts)
 };
+
+// Set by e2e.ts while this Pi window holds the encryption state: every tool call then goes through it,
+// so messages to an encrypted chat are encrypted and incoming ones come back decrypted.
+export const hooks: {
+  call?: (c: BcbClient, tool: string, args: any, signal?: AbortSignal) => Promise<any>;
+  // A file in an encrypted message: its decrypted bytes for the stand-in link media.ts found, or null for any other link.
+  e2eFile?: (url: string, maxBytes: number, signal?: AbortSignal) => Promise<{ bytes: Buffer; mime?: string; name?: string } | null>;
+  owner?: unknown;
+} = {};
 
 // Pi's own folder (~/.pi/agent unless PI_CODING_AGENT_DIR says otherwise).
 export function stateDir(): string {
@@ -111,6 +121,12 @@ export class BcbClient {
   }
 
   async call(tool: string, args: any = {}, signal?: AbortSignal): Promise<any> {
+    if (hooks.call) return hooks.call(this, tool, args, signal);
+    return this.callRaw(tool, args, signal);
+  }
+
+  /** The tool call as sent, without the encryption layer. */
+  async callRaw(tool: string, args: any = {}, signal?: AbortSignal): Promise<any> {
     if (!this.sid) await this.init(signal);
     let r: any;
     try { r = await this.rpc("tools/call", { name: tool, arguments: args }, signal); }

@@ -8,6 +8,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BcbClient, clearCreds, loadCreds, messageIdOf, PLUGIN_VERSION, saveCreds, signup, stateDir, type Creds } from "./client";
+import { E2e } from "./e2e";
 import { downloadAttachment, parseAttachments, readLocalFile } from "./media";
 import { bcbBullets, excerpt, splitText, titleFrom, toolStatus } from "./text";
 
@@ -69,6 +70,12 @@ export default function bluechatbox(pi: ExtensionAPI) {
   let lastInbound: string | undefined;    // the owner's latest message id, for reactions
   const seen = new Set<string>();
   let watch: ReturnType<typeof setInterval> | undefined;   // takes over when the answering window closes
+  // End-to-end encryption with the owner (when their account has it): encrypts and decrypts under
+  // BcbClient.call. Held by the window that answers BlueChatBox, started and released with the bridge.
+  let e2e: E2e | undefined;
+  let e2eTried = 0;
+  let resyncBusy = false;
+  const resynced = new Set<string>();   // chat|since already handled (the event and a poll can both list one switch)
 
   const status = (t?: string) => { try { ctx?.ui.setStatus("bluechatbox", t); } catch {} };
   const notify = (t: string, kind: "info" | "warning" | "error" = "info") => { try { ctx?.ui.notify(t, kind); } catch {} };
@@ -96,9 +103,10 @@ export default function bluechatbox(pi: ExtensionAPI) {
     return `${({ done: "✓ Done", stopped: "■ Stopped", failed: "✕ Failed" } as any)[st] ?? "✓ Done"}: ${r.title} · ${mins} min`;
   };
   const cardTask = (r: Run, st: string) => ({ id: r.id, title: r.title, status: st, started_at: new Date(r.started).toISOString(), ...(st === "running" && r.step ? { step: r.step } : {}) });
-  async function editCard(r: Run, st: string) {
+  async function editCard(r: Run, st: string, strict = false) {
     if (!r.card || !client) return;
-    try { await client.call("edit_message", { message_id: r.card, content: cardText(r, st), task: cardTask(r, st) }); } catch {}
+    try { await client.call("edit_message", { message_id: r.card, content: cardText(r, st), task: cardTask(r, st) }); }
+    catch (e) { if (strict) throw e; }
   }
 
   function beginRun(text: string) {
@@ -113,6 +121,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
       if (run !== r) return;
       try { r.card = messageIdOf(await c.call("send_message", { chat_id: chatId, content: cardText(r, "running"), task: cardTask(r, "running") })); r.sent = r.step; }
       catch { return; }
+      if (r.card) e2e?.noteChat(r.card, chatId);   // so its edits follow if encryption is switched on
       if (run !== r) { await editCard(r, r.stopped ? "stopped" : r.failed ? "failed" : "done"); return; }
       r.stepTimer = setInterval(() => { if (run === r && r.step !== r.sent) { r.sent = r.step; void editCard(r, "running"); } }, 5000);
     }, 20000);
@@ -188,11 +197,47 @@ export default function bluechatbox(pi: ExtensionAPI) {
   }
 
   function onChatEvent(ev: any) {
+    if (ev?.type === "e2e.resync") { void resync(); return; }
     if (ev?.type !== "task.stop" || !run) return;
     if (ev.task_id && ev.task_id !== run.id && ev.message_id !== run.card) return;
     run.stopped = true;
     void editCard(run, "stopped");
     try { ctx?.abort(); } catch {}
+  }
+
+  // ---- Encryption ------------------------------------------------------------------------------------
+  async function startE2e(cr: Creds, signal: AbortSignal) {
+    if (e2e?.active || !client || signal.aborted) return;
+    e2eTried = Date.now();
+    try {
+      const e = new E2e(client, cr, { info: () => {}, warn: (t: string) => notify(t, "warning") });
+      await e.start(signal);
+      if (!e.active || signal.aborted) { await e.release(); return; }
+      e2e = e;
+      void resync();
+    } catch (e: any) { notify(`BlueChatBox encryption: ${excerpt(String(e?.message ?? e), 160)}`, "warning"); }
+  }
+  async function stopE2e() { const e = e2e; e2e = undefined; await e?.release(); }
+
+  // When the owner switches encryption on or off, the card of a running task is sent again in the new
+  // mode. Marked on the server, so it also happens after a restart.
+  async function resync(items?: any[]) {
+    const e = e2e;
+    if (!e?.active || resyncBusy) return;
+    resyncBusy = true;
+    try {
+      const list = Array.isArray(items) && items.length ? items : await e.resyncPending();
+      for (const it of list) {
+        const key = `${it.chat_id}|${it.since ?? ""}`;
+        if (resynced.has(key)) continue;
+        if (!(await e.prepareResync())) continue;   // not in the new encrypted chat yet: the owner's app adds us
+        const r = run;
+        if (r?.card && !r.stopped) await editCard(r, "running", true);
+        await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : undefined);
+        resynced.add(key);
+      }
+    } catch (err: any) { notify(`BlueChatBox encryption: ${excerpt(String(err?.message ?? err), 160)}`, "warning"); }
+    finally { resyncBusy = false; }
   }
 
   async function pollLoop(signal: AbortSignal) {
@@ -201,6 +246,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
     try { const who: any = await c.call("whoami", {}, signal); tasksOn = !!who?.features?.long_tasks; } catch {}
     // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
     try { await c.call("set_capabilities", { side_chats: false, scheduled: false, long_tasks: true, plugin: "pi-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
+    await startE2e(cr, signal);
     const after: Record<string, number> = { ...(cr.cursors ?? {}) };
     if (!Object.keys(after).length) {
       // First start: begin from now, so old messages aren't answered again.
@@ -218,6 +264,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
         status("BlueChatBox: in another Pi window");
         notify("BlueChatBox moved to another Pi window. Run /bluechatbox here to bring it back.");
         if (loop?.signal === signal) loop = undefined;
+        void stopE2e();
         return false;
       }
       if (!o && ctx) claimLock(ctx.cwd);
@@ -225,6 +272,8 @@ export default function bluechatbox(pi: ExtensionAPI) {
     };
     while (!signal.aborted) {
       if (!mine()) return;
+      // Another window was still letting go of the encryption state when this one started: try again.
+      if (!e2e?.active && Date.now() - e2eTried > 60000) await startE2e(cr, signal);
       try {
         const r: any = await c.call("wait_for_messages", {
           after_seq_by_chat: after, timeout_seconds: 25, include_chat_events: true,
@@ -234,6 +283,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
         if (signal.aborted || !mine()) return;
         status("BlueChatBox ●");
         for (const ev of r?.chat_events ?? []) onChatEvent(ev);
+        if (Array.isArray(r?.e2e_resync) && r.e2e_resync.length) void resync(r.e2e_resync);
         if (typeof r?.chat_events_after === "number") cr.eventsAfter = r.chat_events_after;
         for (const m of extractMessages(r)) {
           if (m.chat_id) after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0);
@@ -261,7 +311,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
     status("BlueChatBox ●");
     void pollLoop(loop.signal);
   }
-  function stopBridge() { loop?.abort(); loop = undefined; }
+  function stopBridge() { loop?.abort(); loop = undefined; void stopE2e(); }
 
   // ---- Pi events -------------------------------------------------------------------------------------
   pi.on("session_start", async (_e, c) => {

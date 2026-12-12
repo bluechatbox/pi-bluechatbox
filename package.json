@@ -4,15 +4,37 @@
   "description": "Chat with your Pi agent from the BlueChatBox app on iPhone, Android, Mac and web",
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi-package", "pi", "bluechatbox", "messenger", "chat", "mobile", "telegram-alternative"],
+  "keywords": [
+    "pi-package",
+    "pi",
+    "bluechatbox",
+    "messenger",
+    "chat",
+    "mobile",
+    "telegram-alternative"
+  ],
   "homepage": "https://bluechatbox.com",
-  "repository": { "type": "git", "url": "git+https://github.com/bluechatbox/pi-bluechatbox.git" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bluechatbox/pi-bluechatbox.git"
+  },
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --experimental-transform-types --no-warnings --import ./test/ts-resolve.mjs test/e2e-sim.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },
-  "files": ["src", "README.md", "CHANGELOG.md", "LICENSE"]
+  "files": [
+    "src",
+    "mls",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ]
 }

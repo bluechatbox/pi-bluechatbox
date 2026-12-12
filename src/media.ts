@@ -6,7 +6,7 @@
 // up through send_file as base64.
 import fs from "node:fs";
 import path from "node:path";
-import { loadCreds, stateDir, DEFAULT_BASE } from "./client";
+import { hooks, loadCreds, stateDir, DEFAULT_BASE } from "./client";
 
 export const MAX_IN_BYTES = 20 * 1024 * 1024;
 export const MAX_OUT_BYTES = 10 * 1024 * 1024;  // BlueChatBox send_file data_base64 cap
@@ -63,6 +63,13 @@ export async function downloadAttachment(a: Attachment, signal?: AbortSignal): P
   const fallback = a.kind === "image" ? "image" : "file";
   const name = safeName(a.name ?? fallback, a.mime);
   if (a.bytes && a.bytes > MAX_IN_BYTES) return { ok: false, reason: "too_large", name };
+  // A file in an encrypted message: e2e.ts downloads and decrypts it (its link is a stand-in).
+  if (hooks.e2eFile) {
+    try {
+      const f = await hooks.e2eFile(a.url, MAX_IN_BYTES, signal);
+      if (f) return { ok: true, saved: save(f.bytes, a.mime || f.mime, a.name ?? f.name ?? fallback) };
+    } catch (e: any) { return { ok: false, reason: e?.tooLarge ? "too_large" : "failed", name }; }
+  }
   if (!isAllowedAttachmentUrl(a.url)) return { ok: false, reason: "failed", name };
   try {
     const signals = [AbortSignal.timeout(30000), ...(signal ? [signal] : [])];
@@ -77,17 +84,20 @@ export async function downloadAttachment(a: Attachment, signal?: AbortSignal): P
       chunks.push(Buffer.from(chunk));
     }
     const mime = a.mime || res.headers.get("content-type")?.split(";")[0].trim() || undefined;
-    const fileName = safeName(a.name ?? fallback, mime);
-    const dir = path.join(stateDir(), "inbox");
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "");
-    const file = path.join(dir, `${stamp}-${fileName}`);
-    const data = Buffer.concat(chunks);
-    fs.writeFileSync(file, data, { mode: 0o600 });
-    return { ok: true, saved: { path: file, mime, name: fileName, bytes: total, data } };
+    return { ok: true, saved: save(Buffer.concat(chunks), mime, a.name ?? fallback) };
   } catch {
     return { ok: false, reason: "failed", name };
   }
+}
+
+function save(data: Buffer, mime: string | undefined, rawName: string): Saved {
+  const fileName = safeName(rawName, mime);
+  const dir = path.join(stateDir(), "inbox");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "");
+  const file = path.join(dir, `${stamp}-${fileName}`);
+  fs.writeFileSync(file, data, { mode: 0o600 });
+  return { path: file, mime, name: fileName, bytes: data.length, data };
 }
 
 // Never upload this plugin's own sign-in files, however a path reaches us (symlinks included).
