@@ -2,6 +2,8 @@
 
 Chat with your Pi agent from the BlueChatBox app (iPhone, Android, Mac, web).
 
+End-to-end encryption, built on MLS, the IETF standard used by modern secure messengers. Turn it on in Chat Info.
+
 ## Install
 ```bash
 pi install npm:@bluechatbox/pi-bluechatbox
@@ -32,5 +34,13 @@ Messages you type in the terminal stay in the terminal. Ask your agent to "tell 
 ## Agent tools
 `bluechatbox_send` (message your phone), `bluechatbox_send_file`, `bluechatbox_choices` (tap buttons under a reply) and `bluechatbox_react`. To turn one off, disable it with `pi config`.
 
+## End-to-end encryption
+When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running Pi, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
+- **Encrypted:** message text, photos and files, buttons and task cards.
+- **Not hidden from the server:** who talks to whom and when, and how big messages and files are.
+- **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what Pi sends to its model.
+- Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), compiled to WebAssembly in [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls). The `mls/` folder in the installed package is that repository's automated release build; you can check it came from there by running, in the package's folder, `gh attestation verify mls/bcb_mls_bg.wasm --repo bluechatbox/bluechatbox-mls`.
+- The plugin keeps its encryption keys in `~/.pi/agent/bluechatbox/e2e/` (mode 600). Only the Pi window that answers BlueChatBox uses them. Delete that folder and the agent becomes a new device; your app adds it back the next time you open the chat (older messages stay unreadable to it).
+
 ## Privacy
-The sign-in is stored in `~/.pi/agent/bluechatbox/credentials.json` (mode 600). Your BlueChatBox messages, and the agent's replies and files it sends, go through bluechatbox.com. Only you, the owner, can message your agent; messages from anyone else are ignored.
+The sign-in is stored in `~/.pi/agent/bluechatbox/credentials.json` (mode 600). Your BlueChatBox messages, and the agent's replies and files it sends, go through bluechatbox.com (encrypted, if you turn on end-to-end encryption). Only you, the owner, can message your agent; messages from anyone else are ignored.
