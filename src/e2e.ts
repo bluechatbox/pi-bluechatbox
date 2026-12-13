@@ -16,6 +16,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import { hooks, loadCreds, saveCreds, stateDir as piDir, type BcbClient, type Creds } from "./client";
+import * as safeFetch from "./safe-fetch";
 
 const req = createRequire(import.meta.url);
 let core: any;
@@ -100,12 +101,40 @@ async function readBounded(res: Response, limit: number): Promise<Buffer> {
   return Buffer.concat(chunks, total);
 }
 
+/** Downloads go through an SSRF guard (safe-fetch.ts: addresses checked at connect time, no
+ *  private/loopback/link-local targets, every redirect hop checked); tests put a stand-in here. */
+export const net: { guard?: { fetchWithSsrFGuard: (p: any) => Promise<{ response: Response; release: () => Promise<void> }> } } = { guard: safeFetch };
+
+async function guardedGet(url: string, limit: number, opts: { signal?: AbortSignal; redirects: number; failed: (status: number) => string }) {
+  const u = new URL(url);
+  if (u.protocol !== "https:") throw new Error("Only https links can be fetched");
+  if (u.username || u.password) throw new Error("Links with a user name or password can't be fetched");
+  if (u.port && u.port !== "443") throw new Error("Only links on the standard https port can be fetched");
+  const { response, release } = await net.guard!.fetchWithSsrFGuard({
+    url: u.toString(), requireHttps: true, maxRedirects: opts.redirects, timeoutMs: 60_000,
+    signal: opts.signal, auditContext: "bluechatbox-e2e-file",
+  });
+  try {
+    if (!response.ok) { try { await response.body?.cancel(); } catch {} throw new Error(opts.failed(response.status)); }
+    const bytes = await readBounded(response, limit);
+    return { bytes, mime: response.headers.get("content-type")?.split(";")[0].trim() ?? "" };
+  } finally { try { await release(); } catch {} }
+}
+
+const SENDS = new Set(["send_message", "create_poll", "send_file", "edit_message", "new_chat", "set_chat_title", "report_scheduled_jobs"]);
+
 /** Written like the credentials: owner-only file, replaced in one step. */
 function writeSecret(p: string, data: string | Uint8Array) {
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
   const tmp = `${p}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, data, { mode: 0o600 });
   fs.renameSync(tmp, p);
+}
+
+/** The last on/off this install confirmed for a chat, read from its saved state (no lock needed to read). */
+function savedOn(chat: string): boolean | undefined {
+  try { const v = JSON.parse(fs.readFileSync(path.join(stateDir(), "state.json"), "utf8"))?.on?.[chat]; return typeof v === "boolean" ? v : undefined; }
+  catch { return undefined; }
 }
 
 /** One process at a time owns the MLS state. The lock file holds our pid; a dead process's lock is taken over. */
@@ -157,24 +186,28 @@ export class E2e {
   /** Call once when the channel starts. Turns encryption handling on if the owner's account has
    *  the feature; registers this install as a device so the owner can switch encryption on. */
   async start(signal?: AbortSignal): Promise<void> {
+    // The guard goes in first: until encryption is ready, nothing is sent to a chat that's (or was last
+    // seen) encrypted, whatever happens below (see notReady). index.ts calls start again a minute later.
+    hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
+    hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
+    hooks.owner = this;
     if (!this.creds.ownerChatId) return;
     let s: ChatState;
     try { s = await this.state(this.creds.ownerChatId, true); }
-    catch (e: any) { this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); return; }   // older server
+    catch (e: any) { this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); return; }
     if (!s.available) return;
     // Only the Pi window that answers BlueChatBox holds the encryption state (index.ts starts and
     // releases this with the bridge). Another window still holding it is finishing up: tried again later.
     if (!takeLock()) { this.log.info?.("bluechatbox e2e: another Pi window holds the encryption state"); return; }
-    await this.run(async () => {
-      await this.load();
-      await this.register();
-      if (s.on && s.group_chat_id) await this.sync(s.group_chat_id, true, true);
-    });
+    try {
+      await this.run(async () => {
+        await this.load();
+        await this.register();
+        if (s.on && s.group_chat_id) await this.sync(s.group_chat_id, true, true);
+      });
+    } catch (e: any) { this.log.warn?.(`bluechatbox e2e: setup failed, trying again soon: ${e?.message ?? e}`); return; }
     this.active = true;
     this.stopped = false;
-    hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
-    hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
-    hooks.owner = this;
     this.log.info?.(`BlueChatBox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
     // Keep the member list current while the gateway runs: the agent is usually the member that's
     // online, so a new owner device (new browser, phone) gets in within a minute. Key packages are
@@ -200,8 +233,8 @@ export class E2e {
   async release(): Promise<void> {
     if (!this.active) return;
     this.stopped = true;
-    this.active = false;
-    if (hooks.call && hooks.owner === this) { hooks.call = undefined; hooks.e2eFile = undefined; hooks.owner = undefined; }
+    this.active = false;   // the guard stays: sends to an encrypted chat keep being refused (notReady)
+    if (hooks.owner === this) hooks.e2eFile = undefined;
     await this.chain.catch(() => {});
     this.device = null;
     dropLock();
@@ -607,9 +640,8 @@ export class E2e {
     const r: any = a.view_once && mid
       ? await this.e2e("open_view_once", { message_id: mid })
       : await this.e2e("file_url", { chat_id: chat, file_id: a.id });
-    const res = await fetch(String(r?.url ?? r), { signal: AbortSignal.any([AbortSignal.timeout(60000), ...(signal ? [signal] : [])]), redirect: "error" });
-    if (!res.ok) throw new Error(`download ${res.status}`);
-    const enc = await readBounded(res, maxBytes + 16);   // the file plus its 16-byte tag, never more
+    // the file plus its 16-byte tag, never more; the storage link is used as given (no redirects)
+    const { bytes: enc } = await guardedGet(String(r?.url ?? r), maxBytes + 16, { signal, redirects: 0, failed: (st) => `download ${st}` });
     if (crypto.createHash("sha256").update(enc).digest("base64") !== a.sha256.replace(/\s+/g, "")) throw new Error("checksum mismatch");
     const d = crypto.createDecipheriv("aes-256-gcm", Buffer.from(a.key, "base64"), Buffer.from(a.nonce, "base64"));
     d.setAuthTag(enc.subarray(enc.length - 16));
@@ -625,10 +657,9 @@ export class E2e {
     } else {
       const u = new URL(String(args.url));
       if (u.protocol !== "https:") throw new Error("Only https links can be sent");
-      const res = await fetch(u, { signal: AbortSignal.any([AbortSignal.timeout(60000), ...(signal ? [signal] : [])]) });
-      if (!res.ok) throw new Error(`Couldn't download the file (${res.status})`);
-      bytes = await readBounded(res, MAX_FILE - 16);
-      if (!mime) mime = res.headers.get("content-type")?.split(";")[0].trim() ?? "";
+      const got = await guardedGet(u.toString(), MAX_FILE - 16, { signal, redirects: 3, failed: (st) => `Couldn't download the file (${st})` });
+      bytes = got.bytes;
+      if (!mime) mime = got.mime;
       if (!name) name = decodeURIComponent(u.pathname.split("/").pop() ?? "") || "file";
     }
     if (!bytes.length) throw new Error("The file is empty");
@@ -666,8 +697,23 @@ export class E2e {
   private static refused(e: any) { return /end-to-end encrypted/i.test(String(e?.message ?? e)); }
 
   /** Every MCP tool call goes through here while encryption handling is active. */
+  /** Before encryption is ready: anything sent to a chat that's encrypted (by the server's answer, or by
+   *  the last answer saved here when the server can't say) is refused instead of going out plain. */
+  private async notReady(c: BcbClient, tool: string, args: any, signal?: AbortSignal): Promise<any> {
+    if (!SENDS.has(tool) || !this.creds.ownerChatId) return c.callRaw(tool, args, signal);
+    const chat = String(args?.chat_id ?? this.creds.ownerChatId);   // edits, new side chats and jobs follow the owner's switch
+    let on: boolean | undefined;
+    try { on = !!(await this.state(chat)).on; }
+    catch (e: any) {
+      on = this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat);
+      if (on === undefined) throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
+    }
+    if (on) throw new Error("This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
+    return c.callRaw(tool, args, signal);
+  }
+
   async call(c: BcbClient, tool: string, args: any, signal?: AbortSignal): Promise<any> {
-    if (!this.active) return c.callRaw(tool, args, signal);
+    if (!this.active) return this.notReady(c, tool, args, signal);
     if (tool === "send_message" && args?.chat_id && !args.e2e) {
       if (await this.onForSend(args.chat_id)) return this.sendEncrypted(c, args, signal);
       try { return await c.callRaw(tool, args, signal); }
