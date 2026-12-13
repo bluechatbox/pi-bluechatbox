@@ -223,6 +223,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
   // mode. Marked on the server, so it also happens after a restart.
   async function resync(items?: any[]) {
     const e = e2e;
+    e?.forget();   // a switch happened: the next send asks the server instead of trusting what it had
     if (!e?.active || resyncBusy) return;
     resyncBusy = true;
     try {
