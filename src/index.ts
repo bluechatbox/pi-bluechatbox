@@ -8,7 +8,7 @@ import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BcbClient, clearCreds, loadCreds, messageIdOf, PLUGIN_VERSION, saveCreds, signup, stateDir, type Creds } from "./client";
-import { E2e } from "./e2e";
+import { E2e, acceptOffLocally } from "./e2e";
 import { downloadAttachment, parseAttachments, readLocalFile } from "./media";
 import { bcbBullets, excerpt, splitText, titleFrom, toolStatus } from "./text";
 
@@ -68,6 +68,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
   let run: Run | undefined;
   let choices: string[] | undefined;      // buttons to put under the next reply
   let lastInbound: string | undefined;    // the owner's latest message id, for reactions
+  let plainSkipAt = 0;                     // when we last said an unencrypted message was skipped
   const seen = new Set<string>();
   let watch: ReturnType<typeof setInterval> | undefined;   // takes over when the answering window closes
   // End-to-end encryption with the owner (when their account has it): encrypts and decrypts under
@@ -167,6 +168,15 @@ export default function bluechatbox(pi: ExtensionAPI) {
     if (m.sender?.is_agent || m.is_mine || m.from_self || m.is_ai) return; // our own echoes
     const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
     if (seen.has(id)) return; seen.add(id); if (seen.size > 2000) seen.clear();
+    // In an encrypted chat only a message decrypted here counts: a plain one there isn't the owner's word.
+    const sealed = !!e2e && await e2e.pairOn();
+    if (e2e && !(await e2e.inboundOk(m))) {
+      if (Date.now() - plainSkipAt > 3600_000) {
+        plainSkipAt = Date.now();
+        try { await c.call("send_message", { chat_id: cr.ownerChatId, content: "A message here arrived without encryption, so I didn't read it. If it was yours (sent just before encryption was turned on), please send it again." }); } catch {}
+      }
+      return;
+    }
     lastInbound = id;
     const { text, items } = parseAttachments(String(m.content ?? m.text ?? ""));
     const notes: string[] = [], images: any[] = [], problems: string[] = [];
@@ -185,7 +195,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
     if (replyId) {
       try {
         const found = extractMessages(await c.call("read_messages", { chat_id: cr.ownerChatId, limit: 100 }, signal)).find((x: any) => String(x.id) === String(replyId));
-        if (found) { const b = parseAttachments(String(found.content ?? "")).text; quote = `[Replying to ${found.is_ai ? "you" : found.author ?? "an earlier message"}: "${b ? excerpt(b, 300) : "a photo or file"}"]\n`; }
+        if (found && (!sealed || e2e!.wasOpened(found))) { const b = parseAttachments(String(found.content ?? "")).text; quote = `[Replying to ${found.is_ai ? "you" : found.author ?? "an earlier message"}: "${b ? excerpt(b, 300) : "a photo or file"}"]\n`; }
       } catch {}
     }
     const body = `[BlueChatBox] ${quote}${text}${notes.length ? (text ? "\n" : "") + notes.join("\n") : ""}`;
@@ -196,10 +206,22 @@ export default function bluechatbox(pi: ExtensionAPI) {
     catch (e: any) { notify(`BlueChatBox: couldn't pass a message to Pi (${excerpt(String(e?.message ?? e), 120)})`, "warning"); }
   }
 
-  function onChatEvent(ev: any) {
+  async function onChatEvent(ev: any) {
     if (ev?.type === "e2e.resync") { void resync(); return; }
-    if (ev?.type !== "task.stop" || !run) return;
+    // In an encrypted chat, Stop counts only when the owner's device sent it encrypted ("owner.action").
+    if (ev?.type === "owner.action") {
+      const a = await e2e?.openAction(ev?.action_e2e);
+      if (a?.kind !== "task.stop" || typeof a.message_id !== "string") return;
+      return stopRun({ message_id: a.message_id });
+    }
+    if (ev?.type !== "task.stop") return;
+    if (e2e && await e2e.pairOn()) return;
+    return stopRun(ev);
+  }
+  function stopRun(ev: any) {
+    if (!run) return;
     if (ev.task_id && ev.task_id !== run.id && ev.message_id !== run.card) return;
+    if (!ev.task_id && ev.message_id !== run.card) return;
     run.stopped = true;
     void editCard(run, "stopped");
     try { ctx?.abort(); } catch {}
@@ -246,7 +268,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
     const cr = creds!, c = new BcbClient(cr);
     try { const who: any = await c.call("whoami", {}, signal); tasksOn = !!who?.features?.long_tasks; } catch {}
     // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
-    try { await c.call("set_capabilities", { side_chats: false, scheduled: false, long_tasks: true, plugin: "pi-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
+    try { await c.call("set_capabilities", { side_chats: false, scheduled: false, long_tasks: true, plugin: "pi-bluechatbox", plugin_version: PLUGIN_VERSION, e2e_signed_off: true }, signal); } catch {}
     await startE2e(cr, signal);
     const after: Record<string, number> = { ...(cr.cursors ?? {}) };
     if (!Object.keys(after).length) {
@@ -283,7 +305,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
         backoff = 1000;
         if (signal.aborted || !mine()) return;
         status("BlueChatBox ●");
-        for (const ev of r?.chat_events ?? []) onChatEvent(ev);
+        for (const ev of r?.chat_events ?? []) { try { await onChatEvent(ev); } catch {} }
         if (Array.isArray(r?.e2e_resync) && r.e2e_resync.length) void resync(r.e2e_resync);
         if (typeof r?.chat_events_after === "number") cr.eventsAfter = r.chat_events_after;
         for (const m of extractMessages(r)) {
@@ -419,9 +441,9 @@ export default function bluechatbox(pi: ExtensionAPI) {
 
   // ---- /bluechatbox -----------------------------------------------------------------------------------
   pi.registerCommand("bluechatbox", {
-    description: "Connect Pi to BlueChatBox, or: status, here, disconnect",
+    description: "Connect Pi to BlueChatBox, or: status, here, disconnect, accept-off",
     getArgumentCompletions: (prefix: string) => {
-      const items = ["status", "here", "disconnect"].filter(v => v.startsWith(prefix)).map(v => ({ value: v, label: v }));
+      const items = ["status", "here", "disconnect", "accept-off"].filter(v => v.startsWith(prefix)).map(v => ({ value: v, label: v }));
       return items.length ? items : null;
     },
     handler: async (args: string, c: any) => {
@@ -433,6 +455,12 @@ export default function bluechatbox(pi: ExtensionAPI) {
         if (!(await c.ui.confirm("Disconnect BlueChatBox?", `Forget "${cr.agentName}" on this computer? To delete the agent itself, use Settings → AI Agents in BlueChatBox.`))) return;
         stopBridge(); releaseLock(); clearCreds(); status(undefined);
         c.ui.notify("Disconnected from BlueChatBox.", "info");
+        return;
+      }
+      if (arg === "accept-off") {
+        // When BlueChatBox says encryption is off but your app couldn't send its signed confirmation.
+        acceptOffLocally();
+        c.ui.notify("Done. If BlueChatBox shows encryption as off for this agent, Pi sends unencrypted again from its next check.", "info");
         return;
       }
       if (arg === "here") {

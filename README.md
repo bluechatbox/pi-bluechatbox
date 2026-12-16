@@ -29,6 +29,7 @@ Messages you type in the terminal stay in the terminal. Ask your agent to "tell 
 ## Commands
 - `/bluechatbox`: connect, or show the connection status.
 - `/bluechatbox here`: answer BlueChatBox messages in this Pi window.
+- `/bluechatbox accept-off`: when BlueChatBox shows encryption as off but your app couldn't send its signed confirmation, let this computer send unencrypted again.
 - `/bluechatbox disconnect`: forget the sign-in on this computer. To delete the agent itself, use Settings → AI Agents in BlueChatBox.
 
 ## Agent tools
@@ -36,6 +37,10 @@ Messages you type in the terminal stay in the terminal. Ask your agent to "tell 
 
 ## End-to-end encryption
 When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running Pi, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
+- **Only you turn it off.** When you switch encryption off, your app sends your agent a signed confirmation inside the encrypted chat. Without it, this plugin keeps treating the chat as encrypted and sends nothing unencrypted, whatever the server says. If no device of yours can send it (an older app, or every device was replaced), run `/bluechatbox accept-off` in Pi.
+- **Only your apps decide which devices are in.** Your BlueChatBox apps start the encrypted chat and add or remove your devices. This plugin never starts one and never adds a device, so nothing the server lists can be let in from here. A new phone or browser can read the chat once one of your other devices has opened it.
+- **Only encrypted messages count.** While encryption is on, your agent acts only on messages it decrypted itself. An unencrypted message that shows up in the chat is skipped, and the agent says so once.
+- **Stop is encrypted too.** Stopping a task reaches your agent encrypted from your own device while encryption is on. This needs an up-to-date BlueChatBox app.
 - **Encrypted:** message text, photos and files, buttons and task cards.
 - **Not hidden from the server:** who talks to whom and when, and how big messages and files are.
 - **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what Pi sends to its model.
