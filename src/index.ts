@@ -444,8 +444,8 @@ export default function bluechatbox(pi: ExtensionAPI) {
     const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
     if (seen.has(id) && !replaying.has(id)) return; seen.add(id); if (seen.size > 2000) seen.clear();
     if (m.side_chat && sc.side.on && !sc.side.chats.has(m.chat_id)) await sc.refreshChats(c, signal);   // started since the last look
-    const group = gr.isGroup(m);
     const chatId = String(m.chat_id ?? "");
+    const group = gr.isGroup(m) && !isOwnerChat(chatId);   // a chat known here as the owner's is never a group, whatever the server says
     if (!group && !isOwnerChat(chatId)) return;                                // the owner's chats, and groups
     const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
     if (!sid || !cr.ownerUserId) return;                                       // unknown sender or owner: never trust
