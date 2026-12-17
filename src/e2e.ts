@@ -8,22 +8,20 @@
 // edit_message to an encrypted chat are encrypted here, and read_messages / wait_for_messages come
 // back with the text decrypted, so the rest of the plugin works as before. The MLS core (mls-rs
 // built to wasm, from bluechatbox/bluechatbox-mls) ships in ../mls.
-//
-// Ported from the OpenClaw plugin's e2e.ts, cut down to what Pi uses: messages (with buttons and task
-// cards), edits, files and reads. Pi has no side chats, scheduled jobs or polls, so no titles to encrypt.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { hooks, loadCreds, saveCreds, stateDir as piDir, type BcbClient, type Creds } from "./client";
+import { hooks, saveCreds, stateDir as pluginDir, type BcbClient, type Creds } from "./client";
 import * as safeFetch from "./safe-fetch";
 
 const req = createRequire(import.meta.url);
 let core: any;
 const mls = () => (core ??= req("../mls/bcb_mls.js"));
 
-const stateDir = () => path.join(piDir(), "e2e");
+const stateDir = () => path.join(pluginDir(), "e2e");
 const enc = new TextEncoder(), dec = new TextDecoder();
 const b64 = (u: Uint8Array) => Buffer.from(u).toString("base64");
 const unb64 = (s: string) => new Uint8Array(Buffer.from(s, "base64"));
@@ -42,8 +40,13 @@ type Saved = { user_id: string; device_id: string; joined: Record<string, number
   // need: pairs this install has seen encrypted, with the generation. Only the owner's signed notice (or the
   // local accept-off command) takes a pair out; the server saying "off" does not.
   need?: Record<string, number>;
+  // revs: the newest revision accepted per side chat and field ("<chat>:description"), so an older one can't be put back.
+  revs?: Record<string, number>;
   // acts: ids of owner actions already carried out (id -> when), so one can't be played again.
-  acts?: Record<string, number> };
+  acts?: Record<string, number>;
+  // kept: per side chat, the Instructions (d) and picture (p) this install last decrypted and checked, with the
+  // generation it did so in. After the owner's new device restarts encryption, the agent hands these back.
+  kept?: Record<string, { gen: number; d?: { text: string; rev: number }; p?: { photo: string; main: string } }> };
 // A file inside an encrypted message (protocol: AES-256-GCM per file, key in the MLS message).
 type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null; view_once?: boolean };
 // extra: the body's cards (poll, location, meeting_point, contact), shown as if they were in the payload.
@@ -51,7 +54,10 @@ type Plain = { chat_id: string; text: string | null; reply_to?: string | null; b
   // own: this agent sent it (kept because a sender can't decrypt its own message). Never counts as the owner's.
   own?: boolean;
   // in: decrypted here from the group (someone else's message). Only these count as the owner's word.
-  in?: boolean };
+  in?: boolean;
+  // bind: what an encrypted title or description says it is for (inside the encrypted body, so the server can't change it).
+  // seen: the encryption generation this install decrypted it in.
+  bind?: { for?: string; field?: string; gen?: number; rev?: number; seen?: number } };
 const MAX_FILE = 20 * 1024 * 1024;     // the MCP upload_file limit
 
 // Decrypted messages show their files as the usual content tokens with a stand-in link; media.ts asks
@@ -145,13 +151,13 @@ function writeSecret(p: string, data: string | Uint8Array) {
 
 const inRun = new AsyncLocalStorage<boolean>();   // true inside run(): the MLS state is ours to touch
 const ACCEPT_OFF = "accept-off";                  // marker file written by `/bluechatbox accept-off`
-const HELD = "BlueChatBox says end-to-end encryption was turned off for this chat, but this computer hasn't received your signed confirmation, so nothing was sent unencrypted. Turn encryption off again from an up-to-date BlueChatBox app, or run /bluechatbox accept-off in Pi.";
+const HELD = "BlueChatBox says end-to-end encryption was turned off for this chat, but this computer hasn't received your signed confirmation, so nothing was sent unencrypted. Turn encryption off again from an up-to-date BlueChatBox app, or run /bluechatbox accept-off in Pi";
 class HeldError extends Error { constructor() { super(HELD); } }
 function readSaved(): Saved | null {
   try { return JSON.parse(fs.readFileSync(path.join(stateDir(), "state.json"), "utf8")); } catch { return null; }
 }
-/** For the person running Pi: accept that encryption is off without the owner's signed notice (no owner
- *  device can make one any more, say). Picked up on the next check. */
+/** For the person running the agent: accept that encryption is off without the owner's signed notice
+ *  (no owner device can make one any more, say). The gateway picks the marker up on its next check. */
 export function acceptOffLocally() { writeSecret(path.join(stateDir(), ACCEPT_OFF), new Date().toISOString()); }
 
 /** The last on/off this install confirmed for a chat, read from its saved state (no lock needed to read). */
@@ -201,8 +207,11 @@ export class E2e {
   private synced = new Map<string, { commits: number; roster: number }>();
   private lastRegister = 0;
   private knownOn = new Map<string, boolean>();   // last confirmed on/off per chat (also saved in state.json)
+  private lastOn?: boolean;
   active = false;
   private stopped = false;
+  onChange?: (on: boolean) => void;
+  onDevicesAdded?: () => void;
 
   constructor(private c: BcbClient, private creds: Creds, private log: Log = {}) {}
 
@@ -210,30 +219,47 @@ export class E2e {
    *  the feature; registers this install as a device so the owner can switch encryption on. */
   async start(signal?: AbortSignal): Promise<void> {
     // The guard goes in first: until encryption is ready, nothing is sent to a chat that's (or was last
-    // seen) encrypted, whatever happens below (see notReady). index.ts calls start again a minute later.
+    // seen) encrypted, whatever happens below (see notReady).
     hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
     hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
-    hooks.owner = this;
     if (!this.creds.ownerChatId) return;
+    if (await this.tryStart(signal) === "ready") return;
+    // Not ready (server not answering, encryption not offered to this account yet, another Pi
+    // process holding the state, or a failed setup step): keep trying in the background.
+    (async () => {
+      while (!signal?.aborted && !this.active && !this.stopped) {
+        await new Promise(r => setTimeout(r, this.retryMs));
+        if (signal?.aborted || this.stopped) break;
+        if (await this.tryStart(signal) === "ready") { try { this.onReady?.(); } catch {} }
+      }
+    })();
+  }
+
+  retryMs = 60_000;
+  onReady?: () => void;
+
+  private async tryStart(signal?: AbortSignal): Promise<"ready" | "later"> {
     let s: ChatState;
-    try { s = await this.state(this.creds.ownerChatId, true); }
-    catch (e: any) { this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); return; }
-    if (!s.available) return;
-    // Only the Pi window that answers BlueChatBox holds the encryption state (index.ts starts and
-    // releases this with the bridge). Another window still holding it is finishing up: tried again later.
-    if (!takeLock()) { this.log.info?.("bluechatbox e2e: another Pi window holds the encryption state"); return; }
+    try { s = await this.state(this.creds.ownerChatId!, true); }
+    catch (e: any) { this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); return "later"; }
+    if (!s.available) return "later";
+    if (!takeLock()) { this.log.warn?.("bluechatbox e2e: another Pi window holds the encryption state"); return "later"; }
     try {
       await this.run(async () => {
         await this.load();
         await this.register();
         if (s.on && s.group_chat_id) await this.sync(s.group_chat_id, true, true);
       });
-    } catch (e: any) { this.log.warn?.(`bluechatbox e2e: setup failed, trying again soon: ${e?.message ?? e}`); return; }
+    } catch (e: any) { this.log.warn?.(`bluechatbox e2e: setup failed, trying again soon: ${e?.message ?? e}`); return "later"; }
     this.active = true;
-    this.stopped = false;
-    this.log.info?.(`BlueChatBox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
-    // Keep up with the owner's commits (their apps add and remove devices), and top up key packages
-    // every 10 minutes.
+    this.log.info?.(`bluechatbox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
+    this.tick(signal);
+    return "ready";
+  }
+
+  private tick(signal?: AbortSignal) {
+    // Keep up with the owner's commits while the gateway runs (their apps add and remove devices), and top
+    // up key packages every 10 minutes.
     (async () => {
       let ticks = 0;
       while (!signal?.aborted && !this.stopped) {
@@ -251,20 +277,20 @@ export class E2e {
     })();
   }
 
-  /** This window stops answering BlueChatBox: save, let go of the state, and stop encrypting here. */
+  /** The channel stops: save, let go of the state, and stop encrypting here. The guard stays, so sends to
+   *  an encrypted chat keep being refused (notReady). */
   async release(): Promise<void> {
-    if (!this.active) return;
     this.stopped = true;
-    this.active = false;   // the guard stays: sends to an encrypted chat keep being refused (notReady)
-    if (hooks.owner === this) hooks.e2eFile = undefined;
+    if (!this.active) return;
+    this.active = false;
     await this.chain.catch(() => {});
     this.device = null;
     dropLock();
   }
 
   // ---- re-sending after the owner switches encryption on or off --------------------------------
-  // On every switch the server marks the pair; the plugin then re-sends what's still live (on Pi, the
-  // card of a running task) in the new mode, and clears the mark (resync_done).
+  // On every switch the server marks the pair; the plugin then re-sends what's still live (its job
+  // list and the cards of running tasks) in the new mode, and clears the mark (resync_done).
 
   /** Chats whose owner switched encryption since we last re-sent: [{chat_id, on, since}]. */
   async resyncPending(): Promise<{ chat_id: string; on: boolean; since: string }[]> {
@@ -320,7 +346,7 @@ export class E2e {
       this.st = { user_id: userId, device_id: crypto.randomUUID(), joined: {} };
       this.device = new Device(enc.encode(`${userId}/${this.st.device_id}`));
       this.creds.e2eDevice = this.st.device_id;
-      saveCreds({ ...(loadCreds() ?? this.creds), e2eDevice: this.st.device_id });
+      saveCreds(this.creds);
       try { fs.rmSync(path.join(dir, "plain.json")); } catch {}
     }
     try {
@@ -354,6 +380,9 @@ export class E2e {
     this.states.set(chatId, { at: Date.now(), s });
     this.knownOn.set(chatId, !!s.on);
     if (this.st && (this.st.on ??= {})[chatId] !== !!s.on) { this.st.on[chatId] = !!s.on; if (this.device) void this.run(async () => {}); }
+    // Switched on or off: the plugin re-reports its jobs (encrypted while on).
+    if (chatId === this.creds.ownerChatId && this.lastOn !== undefined && this.lastOn !== s.on) { try { this.onChange?.(s.on); } catch {} }
+    if (chatId === this.creds.ownerChatId) this.lastOn = s.on;
     return s;
   }
 
@@ -407,16 +436,21 @@ export class E2e {
     }
     // Who is in the group is the owner's to decide: their apps add and remove devices. This install only
     // follows their commits, so nothing the server lists can put a device into the encrypted chat from here.
+    // New devices can't read titles encrypted before they joined: let the channel send them again.
+    const size = d.members(g).length, before = this.groupSize.get(main);
+    this.groupSize.set(main, size);
+    if (on && before !== undefined && size > before) { try { this.onDevicesAdded?.(); } catch {} }
     this.synced.set(main, last);
     return true;
   }
 
   // ---- only the owner turns encryption off ------------------------------------------------------
-  // The server says whether the chat is encrypted, but a server that could just say "off" could read the
-  // agent's next messages. So once this install has seen the chat encrypted, "off" counts only with the
+  // The server says whether a pair is encrypted, but a server that could just say "off" could read the
+  // agent's next messages. So once this install has seen a pair encrypted, "off" counts only with the
   // owner's notice: an MLS message from one of their devices, in the pair's group, saying this
-  // generation is turned off. Without it the chat is still treated as encrypted (held), and since the
+  // generation is turned off. Without it the pair is still treated as encrypted (held), and since the
   // server no longer takes encrypted posts, nothing is sent at all.
+  private groupSize = new Map<string, number>();   // members last seen per group (to notice new devices)
   private heldLogged = new Set<string>();
   private badNotices = new Set<string>();
 
@@ -447,12 +481,12 @@ export class E2e {
     if (ok) { this.heldLogged.delete(main); return s; }
     if (!this.heldLogged.has(main)) {
       this.heldLogged.add(main);
-      this.log.warn?.("BlueChatBox: the server says encryption was turned off, but there's no signed confirmation from your device; nothing will be sent unencrypted. Turn it off again from an up-to-date BlueChatBox app, or run /bluechatbox accept-off.");
+      this.log.warn?.("bluechatbox e2e: the server says encryption was turned off, but there's no signed confirmation from the owner's device; nothing will be sent unencrypted. Turn it off again from an up-to-date BlueChatBox app, or run /bluechatbox accept-off in Pi");
     }
     return { ...s, on: true, held: true };
   }
 
-  /** True once the chat may go back to plain: the owner's notice checks out, or the local command was run. */
+  /** True once the pair may go back to plain: the owner's notice checks out, or the local command was run. */
   private async acceptOff(main: string, need: number, s: ChatState): Promise<boolean> {
     const done = (how: string) => {
       delete this.st.need?.[main]; (this.st.on ??= {})[main] = false;
@@ -642,15 +676,15 @@ export class E2e {
     if (p.own) this.ownRows.add(o); else this.ownRows.delete(o);
     if (p.in && !p.own && p.text !== null) this.inRows.add(o); else this.inRows.delete(o);
   }
-  private opened = new WeakSet<object>();   // rows whose content was decrypted here
-  private ownRows = new WeakSet<object>();  // rows whose text is this agent's own (from its sent copy)
-  private inRows = new WeakSet<object>();   // rows decrypted here from someone else's message
+  private opened = new WeakSet<object>();
+  private ownRows = new WeakSet<object>();
+  private inRows = new WeakSet<object>();   // rows decrypted here from someone else's message  // rows whose text is this agent's own (from its sent copy)   // rows whose content was decrypted here
   private shown = new WeakSet<object>();    // …or replaced by our own "can't read this" line
 
-  /** An owner action (here: Stop on a task card) that the owner's device sent encrypted in the pair's group.
-   *  Returns the action when it is genuine, current and new; otherwise null. Checked: it decrypts as a message
-   *  of this pair's group, names this pair, carries the current encryption generation, was made in the last
-   *  24 hours, and its id hasn't been carried out before (ids are kept on disk). */
+  /** An owner action (pause a scheduled job, stop a task, delete a chat…) that the owner's device sent
+   *  encrypted in the pair's group. Returns the action when it is genuine, current and new; otherwise null.
+   *  Checked: it decrypts as a message of this pair's group, names this pair, carries the current encryption
+   *  generation, was made in the last 24 hours, and its id hasn't been carried out before (ids are kept on disk). */
   async openAction(blob: any): Promise<Record<string, any> | null> {
     const owner = this.creds.ownerChatId;
     if (!owner || !this.active || typeof blob?.msg !== "string") return null;
@@ -680,25 +714,22 @@ export class E2e {
     });
   }
 
-  /** Whether the chat is encrypted as far as this computer knows (a fresh answer when the server gives one;
-   *  the server saying "off" without the owner's signed notice still counts as encrypted). */
-  async pairOn(fresh = false): Promise<boolean> {
-    const owner = this.creds.ownerChatId;
-    if (!owner) return false;
-    try { return !!(await this.state(owner, fresh)).on; }
-    catch { return (this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner)) === true; }
-  }
+  /** Whether this row's text is this agent's own message (from the copy it kept when sending). */
+  isOwn(m: any): boolean { return !!m && typeof m === "object" && this.ownRows.has(m); }
   /** Whether this row's content was decrypted from the group. */
   wasOpened(m: any): boolean { return !!m && typeof m === "object" && this.opened.has(m); }
-  /** Whether a message may be acted on. In an encrypted chat only a message decrypted here from someone
-   *  else's message counts (or our own "can't read this" line in its place): a plain row there, or the
-   *  agent's own message handed back as the owner's, is the server's word, not the owner's. */
+  /** Whether a message in the owner's chats may be acted on. In an encrypted pair only a message that was
+   *  decrypted from the group counts (or our own "can't read this" line in its place): a plain row there is
+   *  the server's word, not the owner's, whenever it was written. */
   async inboundOk(m: any): Promise<boolean> {
     if (!m || typeof m !== "object" || !this.creds.ownerChatId) return true;
+    // The agent's own encrypted message handed back as if the owner had sent it: never the owner's word.
     if (this.ownRows.has(m)) return false;
+    // Text counts only when it was decrypted here as someone else's message (a remembered copy with no such
+    // mark, e.g. kept by an older version, isn't taken as a new instruction).
     if (this.opened.has(m)) return this.inRows.has(m);
     if (this.shown.has(m)) return true;
-    if (!(await this.pairOn())) return true;       // not encrypted
+    if (!(await this.pairOn())) return true;       // not an encrypted pair
     return !(await this.pairOn(true));             // encrypted a moment ago: ask again, the owner may just have turned it off
   }
 
@@ -786,6 +817,200 @@ export class E2e {
     return r;
   }
 
+  // ---- titles (side chats and scheduled jobs) --------------------------------------------------
+  // Bound to the pair: the body's chat_id is the main chat. Kept by the SHA-256 of msg, since lists
+  // with the same encrypted titles are read again and again.
+  private async encTitle(body: Record<string, unknown>, forChat?: string): Promise<{ epoch: number; msg: string }> {
+    const main = this.creds.ownerChatId!;
+    // A side chat's title says which chat it is for, and carries a revision (see decryptTitles).
+    const bind = forChat ? { for: forChat, field: "title", gen: Number((await this.state(main)).generation ?? 0), rev: Math.max(Date.now(), (this.st?.revs?.[`${forChat}:title`] ?? 0) + 1) } : undefined;
+    const e = await this.encrypt(main, { ...body, ...(bind ?? {}) });
+    await this.run(async () => { this.keep(`t:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: String(body.title ?? ""), at: Date.now(), ...(bind ? { bind } : {}) }); });
+    return e;
+  }
+
+  /** Encrypted side-chat titles and descriptions in a result (title_e2e / description_e2e) are opened in
+   *  place: the plain text goes into title / description. */
+  /** Titles and Instructions (chats and chat events). While the pair is encrypted, only the encrypted
+   *  field counts: a plain title or description beside it, or instead of it, is dropped, so the server
+   *  can't put words in the owner's mouth (a side chat's Instructions reach the agent as the owner's). */
+  private async decryptTitles(r: any, whole = false, dest?: string) {
+    const FIELDS = ["title", "description"] as const;
+    const items: { o: any; field: "title" | "description" | "photo"; blob: any }[] = [];
+    const walk = (x: any) => {
+      if (Array.isArray(x)) { for (const y of x) walk(y); return; }
+      if (!x || typeof x !== "object") return;
+      if (typeof x.title_e2e?.msg === "string") items.push({ o: x, field: "title", blob: x.title_e2e });
+      if (typeof x.description_e2e?.msg === "string") items.push({ o: x, field: "description", blob: x.description_e2e });
+      // A side chat's picture: opened only to remember its key (the picture itself isn't used by the agent).
+      if (typeof x.image_e2e?.msg === "string" && typeof x.chat_id === "string") items.push({ o: x, field: "photo", blob: x.image_e2e });
+      for (const k of Object.keys(x)) if (k !== "title_e2e" && k !== "description_e2e" && k !== "image_e2e") walk(x[k]);
+    };
+    walk(r);
+    // Where plain titles and Instructions could come from: chats and chat events (never message rows).
+    const carriers: any[] = [];
+    const collect = (x: any) => {
+      if (Array.isArray(x)) { for (const y of x) collect(y); return; }
+      if (!x || typeof x !== "object") return;
+      if (FIELDS.some(f => typeof x[f] === "string" && x[f])) carriers.push(x);
+      for (const k of Object.keys(x)) if (k !== "title_e2e" && k !== "description_e2e") collect(x[k]);
+    };
+    collect(whole ? r : [r?.chat_events, r?.chats]);
+    const owner = this.creds.ownerChatId;
+    if ((!items.length && !carriers.length) || !owner) return;
+    const s = await this.state(owner).catch(() => null);
+    const on = s ? !!s.on : (this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner)) === true;
+    const main = s?.group_chat_id;
+    const opened = new Set<string>();   // fields filled from their encrypted copy
+    const tag = (o: any, f: string) => { let id = this.ids.get(o); if (!id) this.ids.set(o, id = ++this.idSeq); return `${id}:${f}`; };
+    try { if (items.length) await this.run(async () => {
+      await this.load();
+      let synced = false;
+      for (const it of items) {
+        const key = `${it.field === "title" ? "t" : it.field === "photo" ? "p" : "d"}:${crypto.createHash("sha256").update(it.blob.msg).digest("base64url")}`;
+        let p = this.plain.get(key);
+        if (!p && main) {
+          try {
+            if (!synced) { synced = true; await this.sync(main, false); }
+            const g = gid(main);
+            if (Number(it.blob.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+            const got = this.device.process(g, unb64(it.blob.msg));
+            const body = JSON.parse(dec.decode(got.plaintext));
+            if (got.kind !== "app" || body.chat_id !== main) throw new Error("not this pair's");
+            const bind: NonNullable<Plain["bind"]> = {};
+            if (typeof body.for === "string") bind.for = body.for;
+            if (typeof body.field === "string") bind.field = body.field;
+            if (typeof body.gen === "number") bind.gen = body.gen;
+            if (typeof body.rev === "number") bind.rev = body.rev;
+            bind.seen = Number(s?.generation ?? 0);
+            p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now(), bind, ...(it.field === "photo" ? { extra: { main: String(body.main ?? "") } } : {}) };
+          } catch {
+            p = { chat_id: main, text: null, failed: "unreadable", at: Date.now() };
+          }
+          this.keep(key, p);
+        }
+        // The same checks whether it was just decrypted or remembered from before.
+        const where = dest ?? (typeof it.o.chat_id === "string" ? it.o.chat_id : undefined), genNow = Number(s?.generation ?? 0);
+        const ok = !!p && p.text !== null && this.boundTo(p, it.field, where, genNow);
+        if (it.field === "photo") {
+          // Remembered only when it was decrypted in the current generation (an older one can't be trusted to be current).
+          if (on && ok && where && p!.text && p!.bind?.seen === genNow) {
+            this.keepSide(where, genNow, { p: { photo: p!.text!, main: String(p!.extra?.main ?? "") } });
+            let f = this.okFields.get(it.o); if (!f) this.okFields.set(it.o, f = new Set()); f.add("photo");
+          }
+          continue;
+        }
+        if (on && ok && where && it.field === "description") this.keepSide(where, genNow, { d: p!.text ? { text: p!.text!, rev: Number(p!.bind?.rev ?? 0) } : null });
+        if (on) {
+          it.o[it.field] = ok ? p!.text : ""; opened.add(tag(it.o, it.field));
+          if (ok) { let f = this.okFields.get(it.o); if (!f) this.okFields.set(it.o, f = new Set()); f.add(it.field); }
+        }
+        else if (ok && !it.o[it.field]) it.o[it.field] = p!.text;
+      }
+    }); } finally {
+      // Whatever happened above: in an encrypted pair nothing plain is left standing.
+      if (on) {
+        for (const it of items) if (!opened.has(tag(it.o, it.field))) it.o[it.field] = "";
+        for (const o of carriers) for (const f of FIELDS) if (typeof o[f] === "string" && o[f] && !opened.has(tag(o, f))) o[f] = "";
+      }
+    }
+  }
+  /** Whether an opened title or description belongs where the server put it. Inside the encrypted body the
+   *  owner's app says which side chat it is for, which field, which encryption generation, and a revision.
+   *  Instructions must carry all of that (they reach the agent as the owner's standing instructions): one
+   *  made for another side chat, or older than one already accepted, is refused. A title is checked against
+   *  whatever it carries (titles from before this format carry nothing). */
+  private boundTo(p: Plain, field: "title" | "description" | "photo", chat: string | undefined, gen: number): boolean {
+    const b = p.bind ?? {};
+    const strict = field === "description";
+    if (b.field !== undefined ? b.field !== field : strict) return false;
+    if (b.for !== undefined ? (!chat || b.for !== chat) : strict) return false;
+    if (b.gen !== undefined ? b.gen !== gen : strict) return false;
+    if (b.rev === undefined) return !strict;
+    if (!chat) return !strict;
+    const key = `${chat}:${field}`, revs = (this.st.revs ??= {});
+    if (b.rev < (revs[key] ?? 0)) return false;
+    revs[key] = b.rev;
+    return true;
+  }
+  private keepSide(chat: string, gen: number, patch: { d?: { text: string; rev: number } | null; p?: { photo: string; main: string } | null }) {
+    const kept = (this.st.kept ??= {}), cur = { ...(kept[chat] ?? { gen }) };
+    cur.gen = gen;
+    if (patch.d !== undefined) { if (patch.d) cur.d = patch.d; else delete cur.d; }
+    if (patch.p !== undefined) { if (patch.p) cur.p = patch.p; else delete cur.p; }
+    if (cur.d || cur.p) kept[chat] = cur; else delete kept[chat];
+  }
+
+  /** After the owner's device restarts encryption (a new generation): the side chats whose Instructions or
+   *  picture are still there but can't be opened in the new group, with the copy this install last decrypted
+   *  and checked, encrypted again for the new group. `chats` is the list as just read. The caller sends each
+   *  with restore_side_chat and then calls restored(). Nothing is restored for a side chat whose Instructions
+   *  or picture the owner has removed. */
+  async restorable(chats: any[]): Promise<{ chat_id: string; description_e2e?: { epoch: number; msg: string }; image_e2e?: { epoch: number; msg: string } }[]> {
+    const main = this.creds.ownerChatId;
+    if (!main || !this.active) return [];
+    const s = await this.state(main).catch(() => null);
+    if (!s?.on) return [];
+    const gen = Number(s.generation ?? 0), out: any[] = [];
+    for (const c of chats) {
+      const chat = typeof c?.chat_id === "string" ? c.chat_id : "", k = chat ? this.st.kept?.[chat] : undefined;
+      if (!k || c?.is_main || k.gen >= gen) continue;
+      const item: any = { chat_id: chat };
+      if (k.d && c.description_e2e && !this.verified(c, "description")) {
+        const rev = Math.max(Date.now(), (this.st.revs?.[`${chat}:description`] ?? 0) + 1, k.d.rev + 1);
+        const bind = { for: chat, field: "description", gen, rev };
+        const e = await this.encrypt(main, { description: k.d.text, ...bind, restored: true });
+        await this.run(async () => { this.keep(`d:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: k.d!.text, at: Date.now(), bind: { ...bind, seen: gen } }); });
+        item.description_e2e = e;
+      }
+      if (k.p && c.image_e2e && !this.verified(c, "photo")) {
+        const bind = { for: chat, field: "photo", gen, rev: Date.now() };
+        const e = await this.encrypt(main, { photo: k.p.photo, main: k.p.main, ...bind, restored: true });
+        await this.run(async () => { this.keep(`p:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: k.p!.photo, at: Date.now(), bind: { ...bind, seen: gen }, extra: { main: k.p!.main } }); });
+        item.image_e2e = e;
+      }
+      if (item.description_e2e || item.image_e2e) out.push(item);
+    }
+    return out;
+  }
+  /** Sends one hand-back (the server takes it only while it waits for this agent's re-send after a restart). */
+  async sendRestore(item: { chat_id: string; description_e2e?: unknown; image_e2e?: unknown }): Promise<void> {
+    // The server takes encrypted values as {v: 2, epoch, msg}.
+    const v2 = (b: any) => ({ v: 2, epoch: Number(b.epoch), msg: String(b.msg) });
+    await this.e2e("restore_side_chat", { chat_id: item.chat_id, ...(item.description_e2e ? { description_e2e: v2(item.description_e2e) } : {}), ...(item.image_e2e ? { image_e2e: v2(item.image_e2e) } : {}) });
+  }
+  /** The newest title of a side chat that this install decrypted and checked at some point (it keeps them). */
+  keptTitle(chat: string): string | undefined {
+    let best: Plain | undefined;
+    for (const [k, v] of this.plain) if (k.startsWith("t:") && v.bind?.for === chat && v.text && (!best || v.at > best.at)) best = v;
+    return best?.text ?? undefined;
+  }
+  /** A side chat's hand-back was accepted by the server: its kept copy now belongs to the current generation. */
+  async restored(chat: string): Promise<void> {
+    const s = await this.state(this.creds.ownerChatId!).catch(() => null);
+    if (!s) return;
+    await this.run(async () => { const k = this.st.kept?.[chat]; if (k) k.gen = Number(s.generation ?? 0); });
+  }
+  private okFields = new WeakMap<object, Set<string>>();   // objects whose title / description was decrypted and checked here
+  /** Whether this object's title or description came out of the encryption and passed its checks here
+   *  (as opposed to text the server sent, or anything fetched before encryption was set up). */
+  verified(o: any, field: "title" | "description" | "photo"): boolean { return !!o && typeof o === "object" && !!this.okFields.get(o)?.has(field); }
+  /** "on", "off", or "unknown" when the server can't be asked and this computer has never seen the pair's state. */
+  async pairState(): Promise<"on" | "off" | "unknown"> {
+    const owner = this.creds.ownerChatId;
+    if (!owner) return "off";
+    try { return (await this.state(owner)).on ? "on" : "off"; }
+    catch { const v = this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner); return v === undefined ? "unknown" : v ? "on" : "off"; }
+  }
+  private ids = new WeakMap<object, number>();
+  private idSeq = 0;
+
+  /** Opens encrypted fields (title_e2e / description_e2e) of one object, e.g. a chat event's data. */
+  async openFields(o: any, chat?: string): Promise<void> {
+    try { await this.decryptTitles(o, true, chat); }
+    catch { for (const f of ["title", "description"]) if (typeof o?.[f] === "string") o[f] = ""; }   // can't tell: trust nothing plain
+  }
+
   /** For anything we're about to send: whether the chat is encrypted. A fresh answer if the server gives
    *  one, else the last one we had confirmed; with neither, nothing is sent (never plain on a guess). */
   private async onForSend(chatId: string): Promise<boolean> {
@@ -804,14 +1029,106 @@ export class E2e {
   /** Drop every remembered on/off (called on each switch event), so the next send asks the server. */
   forget() { this.states.clear(); }
 
-  /** Message rows of the encrypted chat with the owner, as returned to the plugin: only rows decrypted here (or
+  /** Whether the pair is encrypted as far as this computer knows (a fresh answer when the server gives one;
+   *  the server saying "off" without the owner's signed notice still counts as encrypted). */
+  async pairOn(fresh = false): Promise<boolean> {
+    const owner = this.creds.ownerChatId;
+    if (!owner) return false;
+    try { return !!(await this.state(owner, fresh)).on; }
+    catch { return (this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner)) === true; }
+  }
+  /** For sends: a fresh answer every time (see onForSend); can't check → throws unless it was on. */
+  private async pairOnForSend(): Promise<boolean> {
+    if (!this.creds.ownerChatId) return false;
+    return this.onForSend(this.creds.ownerChatId);
+  }
+
+  private async newChatEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
+    const { title, first_message, ...rest } = args;
+    const out = { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }) };
+    const r = await c.callRaw("new_chat", out, signal);
+    const id = String(r?.chat_id ?? "");
+    // The opening message can't ride along in the clear: it goes as the new chat's first encrypted post.
+    if (id && first_message) {
+      try { await this.sendEncrypted(c, { chat_id: id, content: String(first_message) }, signal); }
+      catch (e: any) { this.log.warn?.(`bluechatbox e2e: first message of the new chat: ${e?.message ?? e}`); }
+    }
+    return r;
+  }
+
+  private async jobsEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
+    const jobs = [];
+    for (const j of args.jobs ?? []) {
+      const { title, schedule, ...rest } = j;
+      jobs.push({ ...rest, e2e: await this.encTitle({ job_id: j.job_id, title: String(title ?? ""), schedule: schedule ?? null }) });
+    }
+    return c.callRaw("report_scheduled_jobs", { ...args, jobs }, signal);
+  }
+
+  /** Plain first; while the pair is encrypted (or the server says so), the encrypted form. */
+  private async titled(c: BcbClient, tool: string, args: any, enc: () => Promise<any>, signal?: AbortSignal) {
+    if (await this.pairOnForSend()) return enc();
+    try { return await c.callRaw(tool, args, signal); }
+    catch (e: any) {
+      if (!/end-to-end encrypted|must be too|encrypted/i.test(String(e?.message ?? e))) throw e;
+      if (this.creds.ownerChatId) this.states.delete(this.creds.ownerChatId);
+      return enc();
+    }
+  }
+
+  /** create_poll to an encrypted chat: the question and options go inside; the server sees only how many options there are. */
+  private async pollEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
+    const options: string[] = (args.options ?? []).map(String).slice(0, 10);
+    const multiple = !!args.multiple;
+    const poll = { question: String(args.question ?? ""), options: options.map((t, i) => ({ id: i + 1, text: t })), multiple };
+    const text = [`📊 ${poll.question}`, ...options.map(t => `• ${t}`)].join("\n");
+    const e = await this.encrypt(args.chat_id, { text, reply_to: null, poll });
+    const r = await c.callRaw("send_message", { chat_id: args.chat_id, e2e: { ...e, poll: { options: options.length, multiple, ...(args.ends_after ? { ends_after: args.ends_after } : {}) } },
+      ...(args.agent_name ? { agent_name: args.agent_name } : {}) }, signal);
+    const mid = r?.message?.id ?? r?.message_id ?? r?.id;
+    if (mid) {
+      this.sentChat.set(String(mid), args.chat_id);
+      await this.run(async () => { this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, extra: { poll }, at: Date.now(), own: true }); });
+    }
+    return r;
+  }
+
+  /** Search an encrypted chat on this computer: read it back page by page (up to 1,000 messages), decrypt,
+   *  and match every word of the query. Newest first, the same shape as the server's search. */
+  private async searchLocal(c: BcbClient, chat: string, args: any, signal?: AbortSignal) {
+    const words = String(args?.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    const limit = Math.min(Math.max(Number(args?.limit) || 10, 1), 50);
+    const results: any[] = [];
+    if (!words.length) return { results, searched_on_this_computer: true };
+    let before: number | undefined;
+    for (let page = 0; page < 10 && results.length < limit; page++) {
+      const r: any = await c.callRaw("read_messages", { chat_id: chat, limit: 100, ...(before ? { before_seq: before } : {}) }, signal);
+      const msgs: any[] = r?.messages ?? [];
+      if (!msgs.length) break;
+      await this.decryptResult(r, chat);
+      const seqs = msgs.map(m => Number(m.seq)).filter(Number.isFinite);
+      for (const m of [...msgs].sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0))) {
+        if (m.deleted || m.deleted_at) continue;
+        if (!this.opened.has(m)) continue;          // only what was decrypted here; never a plain row in an encrypted chat
+        const text = String(m.content ?? "").toLowerCase();
+        if (words.every(w => text.includes(w))) results.push(m);
+        if (results.length >= limit) break;
+      }
+      if (!seqs.length || msgs.length < 100) break;
+      before = Math.min(...seqs);
+    }
+    return { results, searched_on_this_computer: true };
+  }
+
+  /** Set by the channel: whether a chat is one of the owner's chats with this agent (the main chat or a side chat). */
+  isPairChat: (chatId: string) => boolean = (chatId) => chatId === this.creds.ownerChatId;
+  /** Message rows of an encrypted chat with the owner, as returned to the plugin: only rows decrypted here (or
    *  our own "can't read this" line in their place) keep their content. In history (read_messages) any other
    *  row is left out, and so is a row that names another chat than the one asked for. In the live feed
    *  (wait_for_messages) it stays, so the reader moves past it, but emptied of everything the server wrote. */
   private async sealRows(tool: string, r: any, asked?: string): Promise<void> {
     const rows: any[] | undefined = Array.isArray(r?.messages) ? r.messages : Array.isArray(r) ? r : undefined;
-    const owner = this.creds.ownerChatId;
-    if (!rows?.length || !owner) return;
+    if (!rows?.length || !this.creds.ownerChatId) return;
     const history = tool === "read_messages";
     let on: boolean | undefined;
     const keep: any[] = [];
@@ -819,11 +1136,11 @@ export class E2e {
       if (!m || typeof m !== "object") { keep.push(m); continue; }
       const chat = typeof m.chat_id === "string" ? m.chat_id : asked;
       if (history && asked && typeof m.chat_id === "string" && m.chat_id !== asked) continue;
-      if (chat !== owner || this.shown.has(m)) { keep.push(m); continue; }
-      on ??= await this.pairOn();
+      if (!chat || !this.isPairChat(chat) || this.shown.has(m)) { keep.push(m); continue; }
+      on ??= await this.pairOnForSend();
       if (!on) { keep.push(m); continue; }
       if (history) continue;
-      for (const k of Object.keys(m)) if (!["id", "message_id", "chat_id", "seq", "created_at", "sender", "user_id", "sender_id", "is_mine", "from_self", "is_ai"].includes(k)) delete m[k];
+      for (const k of Object.keys(m)) if (!["id", "message_id", "chat_id", "seq", "created_at", "sender", "user_id", "sender_id", "is_mine", "from_self", "side_chat", "chat_kind"].includes(k)) delete m[k];
       m.content = "";
       keep.push(m);
     }
@@ -836,12 +1153,23 @@ export class E2e {
   /** Before encryption is ready: anything sent to a chat that's encrypted (by the server's answer, or by
    *  the last answer saved here when the server can't say) is refused instead of going out plain. */
   private async notReady(c: BcbClient, tool: string, args: any, signal?: AbortSignal): Promise<any> {
-    if (!SENDS.has(tool) || !this.creds.ownerChatId) {
+    if (!(SENDS.has(tool) || tool === "search_messages") || !this.creds.ownerChatId) {
       const r = await c.callRaw(tool, args, signal);
+      // Not ready to decrypt: in a pair last seen encrypted, plain titles and Instructions are dropped too.
+      const owner = this.creds.ownerChatId;
+      if (owner && (tool === "wait_for_messages" || tool === "list_owner_chats") && (this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner)) === true) {
+        const drop = (x: any) => {
+          if (Array.isArray(x)) { for (const y of x) drop(y); return; }
+          if (!x || typeof x !== "object") return;
+          for (const f of ["title", "description"]) if (typeof x[f] === "string") x[f] = "";
+          for (const k of Object.keys(x)) drop(x[k]);
+        };
+        drop([r?.chat_events, r?.chats]);
+      }
       if (tool === "read_messages" || tool === "wait_for_messages") await this.sealRows(tool, r, args?.chat_id);
       return r;
     }
-    const chat = String(args?.chat_id ?? this.creds.ownerChatId);   // edits follow the owner's switch
+    const chat = String(args?.chat_id ?? this.creds.ownerChatId);   // edits, new side chats and jobs follow the owner's switch
     let on: boolean;
     try { const s = await this.state(chat, true); if (s.held) throw new HeldError(); on = !!s.on; }
     catch (e: any) {
@@ -865,6 +1193,15 @@ export class E2e {
         return this.sendEncrypted(c, args, signal);
       }
     }
+    if (tool === "create_poll" && args?.chat_id) {
+      if (await this.onForSend(args.chat_id)) return this.pollEncrypted(c, args, signal);
+      try { return await c.callRaw(tool, args, signal); }
+      catch (e) {
+        if (!E2e.refused(e)) throw e;
+        this.states.delete(args.chat_id);
+        return this.pollEncrypted(c, args, signal);
+      }
+    }
     if (tool === "send_file" && args?.chat_id) {
       if (await this.onForSend(args.chat_id)) return this.sendFileEncrypted(c, args, signal);
       try { return await c.callRaw(tool, args, signal); }
@@ -879,19 +1216,31 @@ export class E2e {
       let chat = this.sentChat.get(String(args.message_id));
       if (!chat) for (const [k, v] of this.plain) if (k.startsWith(`${args.message_id}:`)) { chat = v.chat_id; break; }
       if (!chat) {
-        // Which chat isn't known (a message from before a restart): the owner's switch covers the chat with
-        // the agent, so its answer decides; while it's on, the edit is refused rather than sent plain.
-        if (this.creds.ownerChatId && await this.onForSend(this.creds.ownerChatId)) throw new Error("Couldn't tell which chat this message is in while end-to-end encryption is on, so the edit wasn't sent.");
+        // Which chat isn't known (a message from before a restart): one switch covers every chat with the
+        // agent, so the owner's answer decides; while it's on, the edit is refused rather than sent plain.
+        if (await this.pairOnForSend()) throw new Error("Couldn't tell which chat this message is in while end-to-end encryption is on, so the edit wasn't sent.");
         return c.callRaw(tool, args, signal);
       }
       if (await this.onForSend(chat)) return this.editEncrypted(c, chat, args, signal);
       return c.callRaw(tool, args, signal);
     }
-    if (tool === "read_messages" || tool === "wait_for_messages") {
+    if (tool === "new_chat") return this.titled(c, tool, args, () => this.newChatEncrypted(c, args, signal), signal);
+    if (tool === "set_chat_title" && args?.chat_id) {
+      const { title, ...rest } = args;
+      return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }, String(args.chat_id)) }, signal), signal);
+    }
+    if (tool === "report_scheduled_jobs") return this.titled(c, tool, args, () => this.jobsEncrypted(c, args, signal), signal);
+    // Searching an encrypted chat happens here, over the decrypted messages: the words never go to the server.
+    if (tool === "search_messages") {
+      const chat = String(args?.chat_id ?? this.creds.ownerChatId ?? "");
+      if (chat && await this.onForSend(chat)) return this.searchLocal(c, chat, args, signal);
+      return c.callRaw(tool, args, signal);
+    }
+    if (tool === "read_messages" || tool === "wait_for_messages" || tool === "list_owner_chats") {
       const r = await c.callRaw(tool, args, signal);
-      try { await this.decryptResult(r, args?.chat_id); }
+      try { await this.decryptResult(r, args?.chat_id); await this.decryptTitles(r); }
       catch (e: any) { this.log.warn?.(`bluechatbox e2e: couldn't decrypt: ${e?.message ?? e}`); }
-      finally { await this.sealRows(tool, r, args?.chat_id); }   // also when decrypting failed
+      finally { if (tool !== "list_owner_chats") await this.sealRows(tool, r, args?.chat_id); }   // also when decrypting failed
       return r;
     }
     return c.callRaw(tool, args, signal);

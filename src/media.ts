@@ -2,7 +2,7 @@
 // Incoming: BlueChatBox puts attachments in message text as tokens:
 //   images  ![image](URL#w=..&h=..)
 //   files   [file:NAME|BYTES|MIME](URL)
-// We save them under Pi's folder (bluechatbox/inbox) so the agent can read them. Outgoing: local files go
+// We save them under the Pi's folder (bluechatbox/inbox) so the agent can read them. Outgoing: local files go
 // up through send_file as base64.
 import fs from "node:fs";
 import path from "node:path";
@@ -109,4 +109,29 @@ export function readLocalFile(p: string, cwd: string): { data: string; filename:
   if (!st.isFile()) throw new Error(`${p} is not a file`);
   if (st.size > MAX_OUT_BYTES) throw new Error(`File is ${(st.size / 1048576).toFixed(1)} MB; BlueChatBox accepts up to 10 MB per file`);
   return { data: fs.readFileSync(real).toString("base64"), filename: path.basename(real), mime: MIME_BY_EXT[path.extname(real).toLowerCase()] };
+}
+
+/** Cards in a message (a shared place, a meeting point, a contact, a poll) as text the agent can read. In an
+ *  encrypted chat e2e.ts puts the decrypted cards in the same places. */
+export function cardText(m: any): string {
+  const out: string[] = [];
+  const loc = m?.location ?? m?.payload?.location;
+  const lat = Number(loc?.lat), lng = Number(loc?.lng);
+  if (loc && Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+    const live = m?.live_location ?? m?.payload?.live_location;
+    const what = (m?.meeting_point ?? m?.payload?.meeting_point) ? "Meeting point" : live ? "Live location" : "Location";
+    const place = [loc.name, loc.address].filter((x: unknown) => typeof x === "string" && x.trim()).join(", ");
+    const a = lat.toFixed(6), b = lng.toFixed(6);
+    out.push(`[${what}: ${a}, ${b}${place ? ` (${place})` : ""}, map: https://www.openstreetmap.org/?mlat=${a}&mlon=${b}#map=17/${a}/${b}]`);
+  }
+  const ct = m?.contact ?? m?.payload?.contact;
+  if (ct && typeof ct.username === "string" && ct.username) {
+    out.push(`[Contact: ${typeof ct.name === "string" && ct.name ? `${String(ct.name).slice(0, 80)} ` : ""}(@${String(ct.username).replace(/^@/, "").slice(0, 40)} on BlueChatBox)]`);
+  }
+  const poll = m?.poll ?? m?.payload?.poll;
+  if (poll && typeof poll.question === "string") {
+    const opts = Array.isArray(poll.options) ? poll.options.map((o: any, i: number) => `${o?.id ?? i + 1}. ${String(o?.text ?? o?.label ?? "").slice(0, 100)}${typeof o?.votes === "number" ? ` (${o.votes})` : ""}`).join("; ") : "";
+    out.push(`[Poll: ${poll.question.slice(0, 300)}${opts ? ` — ${opts}` : ""}${poll.multiple ? " (several answers allowed)" : ""}]`);
+  }
+  return out.join("\n");
 }

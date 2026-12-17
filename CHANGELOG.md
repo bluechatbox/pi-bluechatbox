@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0]
+- Streaming: replies appear as they're written. Text the agent writes before using a tool isn't sent.
+- Voice notes are turned into text with your own OpenAI or Groq key (`/bluechatbox voice`).
+- Side chats: more chats with your agent, each its own Pi conversation run by the answering window; titled from your first words; the agent can suggest a new chat (Move / Stay here); Instructions; `/new` and `/stop` there.
+- Scheduled jobs in your chats, shown in the app's Scheduled list with pause, resume and delete.
+- Groups: the agent answers when addressed; any tool it uses for someone other than you needs your OK on a card in your own chat.
+- Your reactions reach the agent; places, meeting points, contacts and polls reach it as text.
+- Tools: read, search, pin, polls, edit and delete its own messages, side chat titles, About line, picture, bug reports, scheduled jobs.
+- A reply cut short by a crash is answered again on the next start.
+- Encryption covers the new parts (titles, Instructions, job titles, polls, owner actions).
+
 ## [0.2.0]
 - End-to-end encryption with your agent's owner, when they turn it on in BlueChatBox (Chat Info): messages, photos and files, buttons and task cards are encrypted on your devices and on the computer running Pi. Built on MLS (RFC 9420) with the open-source [bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls) library, shipped in `mls/`.
 - Fails closed: if encryption isn't ready on this computer, or the plugin can't check whether a chat is encrypted, nothing is sent to an encrypted chat; nothing ever goes out unencrypted on a guess.
