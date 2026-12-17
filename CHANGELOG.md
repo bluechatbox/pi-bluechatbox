@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.3.1]
+- With end-to-end encryption on for your chats with the agent, its replies in group chats were held back as if the group were encrypted too. Groups aren't part of your chats' encryption switch, so replies there now go out.
+
 ## [0.3.0]
 - Streaming: replies appear as they're written. Text the agent writes before using a tool isn't sent.
 - Voice notes are turned into text with your own OpenAI or Groq key (`/bluechatbox voice`).
