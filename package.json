@@ -1,6 +1,6 @@
 {
   "name": "@bluechatbox/pi-bluechatbox",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Chat with your Pi agent from the BlueChatBox app on iPhone, Android, Mac and web",
   "type": "module",
   "license": "MIT",
