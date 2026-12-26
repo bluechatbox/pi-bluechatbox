@@ -3,6 +3,8 @@
 // encrypted (e2e.ts), as job titles do.
 export type Command = { name: string; description: string; takes_text: boolean; group: "command" | "skill" };
 export type Row = { name: string; description?: unknown; takes_text?: boolean; group?: "command" | "skill" };
+// Words can follow these, but they hardly ever do: a tap sends them at once.
+const AT_ONCE = new Set(["new", "status", "stop", "compact", "compress", "help", "usage", "who"]);
 const line = (t: unknown, n: number) => { const s = String(t ?? "").replace(/\s+/g, " ").trim(); return s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "…"; };
 
 /** Everyday commands first, the rest in the agent's own order, then skills by name; no name twice. */
@@ -12,7 +14,7 @@ export function arrange(rows: Row[], first: string[], hidden: string[] = []): Co
     const name = String(r.name ?? "").replace(/^\//, "").toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name) || seen.has(name)) continue;
     seen.add(name);
-    out.push({ name, description: line(r.description, 120), takes_text: !!r.takes_text, group: r.group === "skill" ? "skill" : "command" });
+    out.push({ name, description: line(r.description, 120), takes_text: !!r.takes_text && (r.group === "skill" || !AT_ONCE.has(name)), group: r.group === "skill" ? "skill" : "command" });
   }
   const rank = (c: Command) => first.includes(c.name) ? first.indexOf(c.name) : first.length;
   const commands = out.filter(c => c.group === "command").map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i).map(x => x.c);
