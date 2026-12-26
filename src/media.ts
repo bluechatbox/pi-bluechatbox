@@ -59,14 +59,14 @@ export function isAllowedAttachmentUrl(raw: string): boolean {
 export type Saved = { path: string; mime?: string; name: string; bytes: number; data: Buffer };
 export type DownloadResult = { ok: true; saved: Saved } | { ok: false; reason: "too_large" | "failed"; name: string };
 
-export async function downloadAttachment(a: Attachment, signal?: AbortSignal): Promise<DownloadResult> {
+export async function downloadAttachment(a: Attachment, signal?: AbortSignal, max = MAX_IN_BYTES): Promise<DownloadResult> {
   const fallback = a.kind === "image" ? "image" : "file";
   const name = safeName(a.name ?? fallback, a.mime);
-  if (a.bytes && a.bytes > MAX_IN_BYTES) return { ok: false, reason: "too_large", name };
+  if (a.bytes && a.bytes > max) return { ok: false, reason: "too_large", name };
   // A file in an encrypted message: e2e.ts downloads and decrypts it (its link is a stand-in).
   if (hooks.e2eFile) {
     try {
-      const f = await hooks.e2eFile(a.url, MAX_IN_BYTES, signal);
+      const f = await hooks.e2eFile(a.url, max, signal);
       if (f) return { ok: true, saved: save(f.bytes, a.mime || f.mime, a.name ?? f.name ?? fallback) };
     } catch (e: any) { return { ok: false, reason: e?.tooLarge ? "too_large" : "failed", name }; }
   }
@@ -75,12 +75,12 @@ export async function downloadAttachment(a: Attachment, signal?: AbortSignal): P
     const signals = [AbortSignal.timeout(30000), ...(signal ? [signal] : [])];
     const res = await fetch(a.url, { signal: AbortSignal.any(signals), redirect: "error" });
     if (!res.ok || !res.body) return { ok: false, reason: "failed", name };
-    if (Number(res.headers.get("content-length") || 0) > MAX_IN_BYTES) return { ok: false, reason: "too_large", name };
+    if (Number(res.headers.get("content-length") || 0) > max) return { ok: false, reason: "too_large", name };
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of res.body as any) {
       total += chunk.length;
-      if (total > MAX_IN_BYTES) return { ok: false, reason: "too_large", name };
+      if (total > max) return { ok: false, reason: "too_large", name };
       chunks.push(Buffer.from(chunk));
     }
     const mime = a.mime || res.headers.get("content-type")?.split(";")[0].trim() || undefined;
@@ -88,6 +88,28 @@ export async function downloadAttachment(a: Attachment, signal?: AbortSignal): P
   } catch {
     return { ok: false, reason: "failed", name };
   }
+}
+
+// One message's files together: how many, how much, and how long, so no message can keep a chat waiting or fill the disk.
+export const MESSAGE_LIMITS = { files: 20, bytes: 100 * 1024 * 1024, ms: 120_000 };
+export function messageFiles(signal?: AbortSignal, limits = MESSAGE_LIMITS) {
+  const all = AbortSignal.any([AbortSignal.timeout(limits.ms), ...(signal ? [signal] : [])]);
+  let count = 0, left = limits.bytes, skipped = 0;
+  return {
+    signal: all,
+    /** The next file, or undefined when this message has used up what one message may. */
+    async next(a: Attachment): Promise<DownloadResult | undefined> {
+      if (++count > limits.files || all.aborted || left <= 0) { skipped++; return undefined; }
+      const cap = Math.min(MAX_IN_BYTES, left);
+      const r = await downloadAttachment(a, all, cap);
+      if (r.ok) left -= r.saved.bytes;
+      // Too big for what's left of this message, though not for a file on its own.
+      else if ((r as { reason: string }).reason === "too_large" && cap < MAX_IN_BYTES) { skipped++; left = 0; return undefined; }
+      return r;
+    },
+    /** What to tell the person about the files that were left out. */
+    note: () => skipped && !signal?.aborted ? `${skipped} more file${skipped > 1 ? "s" : ""}: that's too much for one message, so please send ${skipped > 1 ? "them" : "it"} separately` : undefined,
+  };
 }
 
 function save(data: Buffer, mime: string | undefined, rawName: string): Saved {

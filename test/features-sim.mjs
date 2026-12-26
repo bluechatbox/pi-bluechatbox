@@ -239,6 +239,12 @@ ok(sent.at(-1)?.c === "[BlueChatBox] the long question", "an unfinished main-cha
 ok(named("send_message").some(x => /couldn't answer that message/.test(x.content) && x.reply_to === "lost-2"), "one tried twice is skipped with a note");
 ok(gs.prompts.at(-1).text.includes("[Bob in the group]: and 5+5?"), "an unfinished group message is answered again, as its sender");
 
+// one message's files together
+{ const pics = "look " + Array.from({ length: 25 }, (_, i) => `![](https://example.com/${i}.png)`).join(" ");
+  const n0 = named("send_message").length; await msg({ id: "many-1", chat_id: MAIN, content: pics });
+  const said = named("send_message").slice(n0).filter(x => /couldn't open/.test(x.content));
+  ok(said.length === 1 && said[0].content.split("could not be downloaded").length === 21 && /5 more files/.test(said[0].content), "25 files in one message: the first 20 are tried, and the person is told about the rest"); }
+
 // cards
 const { cardText } = await import(path.join(root, "src/media.ts"));
 ok(cardText({ location: { lat: 37.7956, lng: -122.3935, name: "Ferry Building" }, meeting_point: true }).startsWith("[Meeting point: 37.795600"), "a meeting point reaches the agent as one");

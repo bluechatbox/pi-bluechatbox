@@ -22,7 +22,7 @@ Messages you type in the terminal stay in the terminal. Ask your agent to "tell 
 Side chats and groups (below) each get their own Pi conversation, which the answering window runs in the background with the same model and working folder. They're kept in `~/.pi/agent/bluechatbox/sessions/` and don't show in the window.
 
 ## Features
-- **Photos and files** both ways. What you send is saved under `~/.pi/agent/bluechatbox/inbox/` and the agent sees it (models that read images also get the picture). The agent can send you files up to 10 MB.
+- **Photos and files** both ways. What you send is saved under `~/.pi/agent/bluechatbox/inbox/` and the agent sees it (models that read images also get the picture). One message can hold up to 20 files and 100 MB. The agent can send you files up to 10 MB.
 - **Typing and what it's doing**: "typing…" while the agent works, with the current step ("Running a command…", "Editing a file…").
 - **Long tasks**: a reply that takes more than about 20 seconds gets a task card with the current step and a Stop button. Stop cancels the agent's run.
 - **Buttons**: when the agent asks a question with a few clear answers, they show as buttons you can tap.
