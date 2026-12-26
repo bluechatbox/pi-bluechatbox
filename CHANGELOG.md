@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.5]
+- Your agent's commands and skills can show in the BlueChatBox app when you type "/" (in app versions that have the list). In an end-to-end encrypted chat, the list is encrypted too.
+- `/skill-name` in BlueChatBox asks Pi to use that skill, and `/compact` shortens the conversation.
+
 ## [0.3.4]
 - One message's files now have a limit together: up to 20 files, 100 MB and 2 minutes. If some are left out, the agent says so.
 

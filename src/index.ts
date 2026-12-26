@@ -16,6 +16,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BcbClient, clearCreds, loadCreds, messageIdOf, PLUGIN_VERSION, saveCreds, signup, stateDir, type Creds } from "./client";
 import { E2e, acceptOffLocally } from "./e2e";
+import * as cl from "./commands";
 import * as gr from "./groups";
 import * as jb from "./jobs";
 import { cardText as cardOf, messageFiles, parseAttachments, readLocalFile } from "./media";
@@ -114,6 +115,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
   const seen = new Set<string>();
   let watch: ReturnType<typeof setInterval> | undefined;   // takes over when the answering window closes
   let ticker: ReturnType<typeof setInterval> | undefined;  // scheduled jobs
+  const reporter = new cl.Reporter();     // the list behind "/" in the apps
   let jobsDirty = true, jobsSig = "", jobsSentAt = 0;
   const checkedDesc = new Map<string, string>();
   const replaying = new Set<string>();
@@ -494,6 +496,11 @@ export default function bluechatbox(pi: ExtensionAPI) {
     }
     if (cmd === "stop" || cmd === "cancel") { if (run) { run.stopped = true; try { ctx?.abort(); } catch {} } return; }
 
+    if (fromOwner && !group) {
+      if (/^\/compact\s*$/i.test(text.trim())) { void compact(chatId); return; }
+      text = skillText(text);
+    }
+
     const notesFiles: string[] = [], images: any[] = [], problems: string[] = [], heard: string[] = [];
     const seesImages = Array.isArray((ctx.model as any)?.input) && (ctx.model as any).input.includes("image");
     const vc = loadConfig();
@@ -688,6 +695,41 @@ export default function bluechatbox(pi: ExtensionAPI) {
     try { await client.call("report_scheduled_jobs", { jobs: list }); jobsSig = sig; jobsSentAt = Date.now(); }
     catch { jobsDirty = true; }
   }
+  // ---- The list behind "/" -----------------------------------------------------------------------------
+  // What works from BlueChatBox: two commands of this plugin, and the skills Pi has here.
+  function skills(): { name: string; description?: string; file?: string }[] {
+    try {
+      return pi.getCommands().filter(c => c.source === "skill").map(c => ({ name: c.name.replace(/^skill:/, ""), description: c.description, file: c.sourceInfo?.path }));
+    } catch { return []; }   // an older Pi, or no session yet
+  }
+  const commandList = () => cl.arrange([
+    { name: "stop", description: "Stop what your agent is doing in this chat" },
+    { name: "compact", description: "Shorten this conversation's history to free up space" },
+    ...skills().map(s => ({ name: s.name, description: s.description, takes_text: true, group: "skill" as const })),
+  ], ["stop", "compact"]);
+  async function reportCommands() { if (client && creds?.ownerChatId && ctx) await reporter.tick(client, commandList); }
+  /** "/name …" from the list (or Pi's own "/skill:name …") as a request the agent carries out with that skill. */
+  function skillText(text: string): string {
+    const m = /^\/(?:skill:)?([a-z0-9][a-z0-9_-]*)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+    const s = m && skills().find(x => x.name.toLowerCase() === m[1].toLowerCase());
+    if (!s) return text;
+    return `Use your "${s.name}" skill for this${s.file ? ` (read ${s.file} first and follow it)` : ""}.${m![2] ? `\n${m![2]}` : ""}`;
+  }
+  async function compact(chat: string) {
+    const c = client;
+    if (!c) return;
+    const say = (t: string) => send(c, chat, t).catch(() => {});
+    const failed = (e: any) => say(`I couldn't shorten it: ${excerpt(String(e?.message ?? e), 160)}`);
+    try {
+      if (chat !== main()) {
+        const room = getRoom(chat, false);
+        if (room.run) { await say("I'm still working here. Try again when I'm done."); return; }
+        await (await openRoom(room)).compact();
+        await say("Done, this conversation is shorter now.");
+      } else if (!ctx?.isIdle()) await say("I'm still working. Try again when I'm done.");
+      else ctx.compact({ onComplete: () => { void say("Done, this conversation is shorter now."); }, onError: (e: any) => { void failed(e); } });
+    } catch (e: any) { await failed(e); }
+  }
   function runDueJobs() {
     const cr = creds;
     if (!cr?.ownerChatId || !client || !ctx) return;
@@ -711,8 +753,8 @@ export default function bluechatbox(pi: ExtensionAPI) {
     try {
       const e = new E2e(client, cr, { info: () => {}, warn: (t: string) => notify(t, "warning") } as any);
       e.isPairChat = (id: string) => isOwnerChat(id);
-      e.onChange = () => { jobsDirty = true; };
-      e.onDevicesAdded = () => { jobsDirty = true; void resendTitles(); };
+      e.onChange = () => { jobsDirty = true; reporter.dirty = true; };
+      e.onDevicesAdded = () => { jobsDirty = true; reporter.dirty = true; void resendTitles(); };
       e.onReady = () => { if (client) void sc.refreshChats(client).catch(() => {}); void resync(); };
       e2e = e;
       await e.start(signal);
@@ -757,6 +799,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
           }
         }
         for (const r of [run, ...[...rooms.values()].map(x => x.run)]) if (r?.card && !r.stopped) await editCard(r, "running", true);
+        reporter.dirty = true; void reportCommands();
         await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : undefined);
         resynced.add(key);
       }
@@ -772,6 +815,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
       tasksOn = !!who?.features?.long_tasks;
       sc.side.mainChatId = cr.ownerChatId!;
       sc.side.on = !!who?.features?.side_chats;
+      reporter.features(who);
       gr.setup({ userId: who?.user_id, username: who?.username, name: who?.name ?? cr.agentName });
     } catch {}
     // Tell BlueChatBox which features this plugin handles, so the owner's apps offer them.
@@ -795,12 +839,14 @@ export default function bluechatbox(pi: ExtensionAPI) {
     }
     try { await recover(signal); } catch {}
     void reportJobs(true);
+    void reportCommands();
     let tick = 0;
     clearInterval(ticker);
     ticker = setInterval(() => {
       if (signal.aborted) { clearInterval(ticker); return; }
       runDueJobs();
       void reportJobs();
+      void reportCommands();
       if (!sc.side.on && client && ++tick % 45 === 0) void client.call("whoami").then((w: any) => { if (w?.features?.side_chats) { sc.side.on = true; void sc.refreshChats(client!); } }).catch(() => {});
     }, 20_000);
     let backoff = 1000;
@@ -1193,6 +1239,6 @@ export default function bluechatbox(pi: ExtensionAPI) {
   }
 
   // For the offline test.
-  (bluechatbox as any)._test = { onMessage, onChatEvent, toolRequest, rooms, runDueJobs, reportJobs, recover, noteReaction, get run() { return run; },
+  (bluechatbox as any)._test = { onMessage, onChatEvent, toolRequest, rooms, runDueJobs, reportJobs, reportCommands, reporter, recover, noteReaction, get run() { return run; },
     set client(v: any) { client = v; }, set creds(v: any) { creds = v; }, set ctx(v: any) { ctx = v; }, set e2e(v: any) { e2e = v; }, set tasksOn(v: boolean) { tasksOn = v; }, openRoom, closeRoom, getRoom, enqueue, notes, choices };
 }

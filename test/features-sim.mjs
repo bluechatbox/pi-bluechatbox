@@ -245,6 +245,24 @@ ok(gs.prompts.at(-1).text.includes("[Bob in the group]: and 5+5?"), "an unfinish
   const said = named("send_message").slice(n0).filter(x => /couldn't open/.test(x.content));
   ok(said.length === 1 && said[0].content.split("could not be downloaded").length === 21 && /5 more files/.test(said[0].content), "25 files in one message: the first 20 are tried, and the person is told about the rest"); }
 
+// the list behind "/"
+{ pi.getCommands = () => [{ name: "bluechatbox", source: "extension" }, { name: "fix", source: "prompt" }, { name: "skill:pdf-tools", description: "Work with PDFs", source: "skill", sourceInfo: { path: "/s/pdf-tools/SKILL.md" } }];
+  const n0 = named("report_commands").length;
+  T.reporter.features({ features: {} }); await T.reportCommands();
+  ok(named("report_commands").length === n0, "BlueChatBox doesn't take command lists yet: nothing is sent");
+  T.reporter.features({ features: { command_list: true } }); T.reporter.waitUntil = 0;
+  await T.reportCommands(); await T.reportCommands();
+  const r = named("report_commands").slice(n0);
+  ok(r.length === 1 && r[0].commands.map(c => c.name).join() === "stop,compact,pdf-tools" && r[0].commands[2].group === "skill", "what works from here is reported once: two commands, then the skills");
+  await msg({ id: "sk1", chat_id: MAIN, content: "/pdf-tools join a.pdf and b.pdf" });
+  ok(/Use your "pdf-tools" skill/.test(sent.at(-1).c) && sent.at(-1).c.includes("/s/pdf-tools/SKILL.md") && sent.at(-1).c.endsWith("join a.pdf and b.pdf"), "a skill picked from the list reaches Pi as a request to use it");
+  await msg({ id: "sk2", chat_id: MAIN, content: "/unknown thing" });
+  ok(sent.at(-1).c.endsWith("/unknown thing"), "other words with a slash stay as they are");
+  let compacted = 0; const idle = T.ctx; const s0 = sent.length;
+  T.ctx = { ...idle, isIdle: () => true, compact: o => { compacted++; o.onComplete({}); } };
+  await msg({ id: "sk3", chat_id: MAIN, content: "/compact" }); await sleep(50);
+  ok(compacted === 1 && sent.length === s0 && /shorter now/.test(named("send_message").at(-1).content), "/compact shortens the conversation and says so"); }
+
 // cards
 const { cardText } = await import(path.join(root, "src/media.ts"));
 ok(cardText({ location: { lat: 37.7956, lng: -122.3935, name: "Ferry Building" }, meeting_point: true }).startsWith("[Meeting point: 37.795600"), "a meeting point reaches the agent as one");
