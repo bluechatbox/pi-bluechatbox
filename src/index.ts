@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BcbClient, clearCreds, loadCreds, messageIdOf, PLUGIN_VERSION, saveCreds, signup, stateDir, type Creds } from "./client";
+import { accountRemoved, BcbClient, clearCreds, confirmRemoved, forgetAgent, greeting, loadCreds, refusedSignIn, messageIdOf, PLUGIN_VERSION, saveCreds, signup, stateDir, type Creds } from "./client";
 import { E2e, acceptOffLocally } from "./e2e";
 import * as cl from "./commands";
 import * as gr from "./groups";
@@ -751,7 +751,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
     if (e2e?.active || !client || signal.aborted) return;
     e2eTried = Date.now();
     try {
-      const e = new E2e(client, cr, { info: () => {}, warn: (t: string) => notify(t, "warning") } as any);
+      const e = new E2e(client, cr, { info: () => {}, warn: (t: string) => { if (!/agent_removed:/.test(t)) notify(t, "warning"); } } as any);   // a removed agent: the message loop says so
       e.isPairChat = (id: string) => isOwnerChat(id);
       e.onChange = () => { jobsDirty = true; reporter.dirty = true; };
       e.onDevicesAdded = () => { jobsDirty = true; reporter.dirty = true; void resendTitles(); };
@@ -888,9 +888,16 @@ export default function bluechatbox(pi: ExtensionAPI) {
         }
         cr.cursors = { ...after };
         try { saveCreds(cr); } catch {}
-      } catch {
+      } catch (e) {
         if (signal.aborted) return;
         status("BlueChatBox: reconnecting…");
+        if (await confirmRemoved(cr, e)) {
+          if (signal.aborted) return;
+          removedByOwner(cr);
+          notify(`"${cr.agentName}" was removed in BlueChatBox. Run /bluechatbox to connect again.`, "warning");
+          return;
+        }
+        if (signal.aborted) return;
         await sleep(backoff); backoff = Math.min(backoff * 2, 30000);
       }
     }
@@ -915,6 +922,14 @@ export default function bluechatbox(pi: ExtensionAPI) {
     client = new BcbClient(creds);
     status("BlueChatBox ●");
     void pollLoop(loop.signal);
+  }
+  /** The owner removed this agent in BlueChatBox: stop, and forget its sign-in. */
+  function removedByOwner(cr: Creds) {
+    forgetAgent(cr);
+    stopBridge();
+    if (lockOwner() === process.pid) releaseLock();
+    creds = null; client = undefined;
+    status(undefined);
   }
   function stopBridge() { loop?.abort(); loop = undefined; clearInterval(ticker); void stopE2e(); void closeRooms(); }
 
@@ -1187,7 +1202,16 @@ export default function bluechatbox(pi: ExtensionAPI) {
         const other = lockOwner();
         let line = "";
         try { const w: any = await new BcbClient(cr).call("whoami"); line = `BlueChatBox accepts the sign-in (${w?.name ?? cr.agentName}).`; }
-        catch (e: any) { line = `BlueChatBox didn't accept the sign-in: ${excerpt(String(e?.message ?? e), 120)}`; }
+        catch (e: any) {
+          if (await confirmRemoved(cr, e)) {
+            removedByOwner(cr);
+            c.ui.notify(`"${cr.agentName}" was removed in BlueChatBox. Let's connect again.`, "warning");
+            await connectFlow(c, null);
+            return;
+          }
+          line = `BlueChatBox didn't accept the sign-in: ${excerpt(String(e?.message ?? e), 120)}`;
+          if (refusedSignIn(e)) line += `\nIf you removed "${cr.agentName}" in BlueChatBox, run /bluechatbox disconnect, then /bluechatbox to connect again.`;
+        }
         c.ui.notify([
           `Connected as "${cr.agentName}", owner ${cr.ownerName ?? cr.ownerUserId}.`,
           other === process.pid ? "This window answers BlueChatBox messages." : other ? "Another Pi window answers BlueChatBox messages. Run /bluechatbox here to move it here." : "No Pi window is answering right now.",
@@ -1202,6 +1226,7 @@ export default function bluechatbox(pi: ExtensionAPI) {
 
   async function connectFlow(c: any, existing: Creds | null) {
     let cr = existing;
+    if (cr && await accountRemoved(cr)) { removedByOwner(cr); cr = null; }   // started earlier, then removed before it was approved
     if (!cr) {
       const name = (await c.ui.input("Name for your agent on BlueChatBox", "Pi"))?.trim() || "Pi";
       const owner = (await c.ui.input("Your BlueChatBox username or email (leave empty if you don't have an account yet)", "username or email"))?.trim() ?? "";
@@ -1227,13 +1252,14 @@ export default function bluechatbox(pi: ExtensionAPI) {
       return;
     }
     cr.ownerUserId = owner.user_id; cr.ownerName = owner.name;
+    let dm: any;
     try {
-      const dm: any = await bcb.call("open_owner_dm");
+      dm = await bcb.call("open_owner_dm");
       cr.ownerChatId = dm?.chat_id ?? dm?.id ?? (typeof dm === "string" ? dm : undefined);
     } catch (e: any) { c.ui.notify(`Couldn't open your chat: ${excerpt(String(e?.message ?? e), 160)}`, "error"); return; }
     delete (cr as any).viaOwner;
     saveCreds(cr);
-    try { await bcb.call("send_message", { chat_id: cr.ownerChatId, content: "Hi! I'm your Pi agent, now connected to BlueChatBox. I answer here while Pi is open on your computer." }); } catch {}
+    try { await bcb.call("send_message", { chat_id: cr.ownerChatId, content: greeting(dm, "while_running", "Hi! I'm your Pi agent, now connected to BlueChatBox. I answer here while Pi is open on your computer.") }); } catch {}
     stopBridge(); startBridge(true);
     c.ui.notify(`Connected to ${owner.name}. Message your agent in BlueChatBox while this Pi window is open.`, "info");
   }

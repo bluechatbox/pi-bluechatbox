@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.7]
+- If you remove the agent in BlueChatBox, Pi now says so and lets you connect again straight away, instead of trying to reconnect.
+- The agent's first hello is in the language you use BlueChatBox in.
+
 ## [0.3.6]
 - When you sign in on a new phone or browser, your agent sends its commands, side chat titles and scheduled jobs again, so that device can read them in an end-to-end encrypted chat.
 
