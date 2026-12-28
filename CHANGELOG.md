@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.3.8]
+- In a Pi window that isn't connected to BlueChatBox, the agent's send tools now check for end-to-end encryption first: nothing is sent to an encrypted chat from there.
+
 ## [0.3.7]
 - If you remove the agent in BlueChatBox, Pi now says so and lets you connect again straight away, instead of trying to reconnect.
 - The agent's first hello is in the language you use BlueChatBox in.

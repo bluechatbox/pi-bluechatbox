@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_BASE = "https://bluechatbox.com";
-export const PLUGIN_VERSION = "0.3.7";
+export const PLUGIN_VERSION = "0.3.8";
 
 export type Creds = {
   cursors?: Record<string, number>;
@@ -164,7 +164,7 @@ export class BcbClient {
 
   async call(tool: string, args: any = {}, signal?: AbortSignal): Promise<any> {
     if (hooks.call) return hooks.call(this, tool, args, signal);
-    return this.callRaw(tool, args, signal);
+    return (await import("./e2e")).guardedCall(this, tool, args, signal);   // no encryption here: sends are still checked
   }
 
   /** The tool call as sent, without the encryption layer. */
