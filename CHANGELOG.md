@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.3.9]
+- A message you write right after approving your agent, before it runs for the first time, is now answered instead of skipped.
+
 ## [0.3.8]
 - In a Pi window that isn't connected to BlueChatBox, the agent's send tools now check for end-to-end encryption first: nothing is sent to an encrypted chat from there.
 

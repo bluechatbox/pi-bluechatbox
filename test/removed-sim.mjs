@@ -1,7 +1,7 @@
 // Offline test: the owner removes the agent in BlueChatBox while Pi is connected (or BlueChatBox only hiccups).
 // Run: node --experimental-transform-types --no-warnings --import ./test/ts-resolve.mjs test/removed-sim.mjs
 import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import { register } from "node:module";
-import { jwt, listen, st } from "./standin.mjs";
+import { EARLY, firstLook, jwt, listen, st } from "./standin.mjs";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-pi-removed-")); process.env.PI_CODING_AGENT_DIR = dir;
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const fakeSdk = path.join(dir, "fake-sdk.mjs");
@@ -78,9 +78,10 @@ st.mode = "refused"; st.status = "removed"; notes.length = 0; await sleep(2500);
 ok(!have() && bar === undefined, "really removed: the old sign-in is forgotten and the status line is gone");
 ok(notes.some(n => /"FOX" was removed in BlueChatBox\. Run \/bluechatbox to connect again/.test(n)), "...and Pi says so");
 const n0 = st.calls.length; await sleep(1500); ok(st.calls.length === n0, "...and stops asking BlueChatBox");
-st.greetings = { while_running: "你好！我是 FOX，已连接到 BlueChatBox。" }; answers = ["FOX 2", "koala"];
+st.greetings = { while_running: "你好！我是 FOX，已连接到 BlueChatBox。" }; answers = ["FOX 2", "koala"]; st.early = EARLY; st.calls.length = 0;
 await cmd.handler("", ctx); await sleep(300);
 ok(st.signups === 1 && have()?.ownerChatId === "new-chat", "/bluechatbox connects a new agent straight away");
+await sleep(1500); ok(firstLook()?.["new-chat"] === 0, "what the owner wrote before the first start is read, not skipped"); st.early = undefined;
 ok(st.calls.find(c => c.n === "send_message")?.a.content === st.greetings.while_running, "the first hello is in the owner's language");
 await stop();
 // Removed while Pi was closed, sign-in expired: found by /bluechatbox itself.

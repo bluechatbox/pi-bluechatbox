@@ -1258,6 +1258,8 @@ export default function bluechatbox(pi: ExtensionAPI) {
       cr.ownerChatId = dm?.chat_id ?? dm?.id ?? (typeof dm === "string" ? dm : undefined);
     } catch (e: any) { c.ui.notify(`Couldn't open your chat: ${excerpt(String(e?.message ?? e), 160)}`, "error"); return; }
     delete (cr as any).viaOwner;
+    // A new chat, read from its beginning: what the owner writes before the first start is answered, not skipped.
+    if (cr.ownerChatId) cr.cursors = { [cr.ownerChatId]: 0 };
     saveCreds(cr);
     try { await bcb.call("send_message", { chat_id: cr.ownerChatId, content: greeting(dm, "while_running", "Hi! I'm your Pi agent, now connected to BlueChatBox. I answer here while Pi is open on your computer.") }); } catch {}
     stopBridge(); startBridge(true);
